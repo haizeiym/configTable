@@ -69,18 +69,63 @@ const hiddenFields = reactive<Record<string, boolean>>({})
 const fieldAliases = reactive<Record<string, string>>({})
 const customOrder = ref<string[]>([])
 const columnWidths = reactive<Record<string, number>>({})
+const initialColWidths = reactive<Record<string, number>>({})
 const resizingCol = ref<string | null>(null)
 let activeResizeCleanup: (() => void) | null = null
 
 const hasCustomWidths = computed(() => Object.keys(columnWidths).length > 0)
 
+function getDefaultColWidth(colKey: string): number {
+  if (colKey === '__key') return 240
+  if (colKey === '__type') return 104
+  if (colKey === '__idx') return 60
+  if (colKey === '__val') return 260
+  if (colKey === '__act') return 64
+  return 160
+}
+
+function getEffectiveColWidth(colKey: string): number {
+  return columnWidths[colKey] ?? getDefaultColWidth(colKey)
+}
+
+const activeColumnKeys = computed<string[]>(() => {
+  if (mode.value === 'object') {
+    return showTypeCol.value
+      ? ['__key', '__type', '__val', '__act']
+      : ['__key', '__val', '__act']
+  }
+  if (mode.value === 'object-array') {
+    return ['__idx', ...visibleFields.value.map((col) => `col:${col}`), '__act']
+  }
+  return ['__idx', '__type', '__val', '__act']
+})
+
+const tableWidthStyle = computed<Record<string, string> | undefined>(() => {
+  if (!hasCustomWidths.value) return undefined
+  const total = activeColumnKeys.value.reduce((sum, key) => sum + getEffectiveColWidth(key), 0)
+  return {
+    width: `${total}px`,
+    minWidth: `${total}px`,
+    tableLayout: 'fixed',
+  }
+})
+
 function getColStyle(colKey: string): Record<string, string> | undefined {
-  const w = columnWidths[colKey]
-  if (w === undefined) return undefined
+  if (!hasCustomWidths.value) return undefined
+  const w = getEffectiveColWidth(colKey)
   return {
     width: `${w}px`,
     minWidth: `${w}px`,
     maxWidth: `${w}px`,
+  }
+}
+
+function clearColumnWidths() {
+  for (const key of Object.keys(columnWidths)) {
+    delete columnWidths[key]
+  }
+  for (const key of Object.keys(initialColWidths)) {
+    delete initialColWidths[key]
   }
 }
 
@@ -89,10 +134,23 @@ function startColResize(colKey: string, event: MouseEvent, minWidth = 80) {
   event.stopPropagation()
   const handle = event.currentTarget as HTMLElement | null
   const th = handle?.closest('th')
-  if (!th) return
+  const tr = th?.parentElement
+  if (!th || !tr) return
 
   const startX = event.clientX
-  const startWidth = th.getBoundingClientRect().width
+  const wasEmpty = !hasCustomWidths.value
+  const pendingSnapshots: Record<string, number> = {}
+
+  for (const cell of Array.from(tr.children) as HTMLElement[]) {
+    const key = cell.dataset.colKey
+    if (key && columnWidths[key] === undefined) {
+      pendingSnapshots[key] = Math.round(cell.getBoundingClientRect().width)
+    }
+  }
+
+  const startWidth =
+    columnWidths[colKey] ?? pendingSnapshots[colKey] ?? Math.round(th.getBoundingClientRect().width)
+  let hasMoved = false
   resizingCol.value = colKey
 
   const prevCursor = document.body.style.cursor
@@ -102,6 +160,19 @@ function startColResize(colKey: string, event: MouseEvent, minWidth = 80) {
 
   const onMouseMove = (moveEvent: MouseEvent) => {
     const delta = moveEvent.clientX - startX
+    if (!hasMoved && delta === 0) return
+    if (!hasMoved) {
+      hasMoved = true
+      for (const [k, w] of Object.entries(pendingSnapshots)) {
+        columnWidths[k] = w
+        if (initialColWidths[k] === undefined) {
+          initialColWidths[k] = w
+        }
+      }
+      if (initialColWidths[colKey] === undefined) {
+        initialColWidths[colKey] = startWidth
+      }
+    }
     columnWidths[colKey] = Math.max(minWidth, Math.round(startWidth + delta))
   }
 
@@ -112,6 +183,9 @@ function startColResize(colKey: string, event: MouseEvent, minWidth = 80) {
     document.body.style.cursor = prevCursor
     document.body.style.userSelect = prevUserSelect
     activeResizeCleanup = null
+    if (!hasMoved && wasEmpty) {
+      clearColumnWidths()
+    }
   }
 
   activeResizeCleanup = cleanup
@@ -120,7 +194,17 @@ function startColResize(colKey: string, event: MouseEvent, minWidth = 80) {
 }
 
 function resetColWidth(colKey: string) {
-  delete columnWidths[colKey]
+  if (initialColWidths[colKey] !== undefined) {
+    columnWidths[colKey] = initialColWidths[colKey]
+  } else {
+    delete columnWidths[colKey]
+  }
+  const allAtInitial = Object.keys(columnWidths).every(
+    (k) => initialColWidths[k] !== undefined && columnWidths[k] === initialColWidths[k],
+  )
+  if (allAtInitial) {
+    clearColumnWidths()
+  }
 }
 
 onBeforeUnmount(() => {
@@ -222,9 +306,7 @@ function resetFieldDisplay() {
   for (const key of Object.keys(fieldAliases)) {
     delete fieldAliases[key]
   }
-  for (const key of Object.keys(columnWidths)) {
-    delete columnWidths[key]
-  }
+  clearColumnWidths()
   customOrder.value = []
   showTypeCol.value = true
   fieldSearch.value = ''
@@ -513,6 +595,7 @@ function deleteObjectArrayColumn(col: string) {
   delete hiddenFields[col]
   delete fieldAliases[col]
   delete columnWidths[`col:${col}`]
+  delete initialColWidths[`col:${col}`]
   for (const cellKey of Object.keys(expandedCells)) {
     if (cellKey.endsWith(`::${col}`)) {
       delete expandedCells[cellKey]
@@ -687,10 +770,10 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
     <!-- MODE 1: PLAIN OBJECT (Key-Value Table) -->
     <template v-if="mode === 'object'">
       <div class="rt-table-scroll">
-        <table class="rt-table" :class="{ 'has-custom-widths': hasCustomWidths }">
+        <table class="rt-table" :style="tableWidthStyle">
           <thead>
             <tr>
-              <th class="col-key" :style="getColStyle('__key')">
+              <th class="col-key" data-col-key="__key" :style="getColStyle('__key')">
                 <span>键名 (Key)</span>
                 <span
                   class="col-resize-handle"
@@ -700,7 +783,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth('__key')"
                 />
               </th>
-              <th v-if="showTypeCol" class="col-type" :style="getColStyle('__type')">
+              <th v-if="showTypeCol" class="col-type" data-col-key="__type" :style="getColStyle('__type')">
                 <span>类型</span>
                 <span
                   class="col-resize-handle"
@@ -710,7 +793,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth('__type')"
                 />
               </th>
-              <th class="col-val" :style="getColStyle('__val')">
+              <th class="col-val" data-col-key="__val" :style="getColStyle('__val')">
                 <span>值 (Value)</span>
                 <span
                   class="col-resize-handle"
@@ -720,7 +803,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth('__val')"
                 />
               </th>
-              <th class="col-act">操作</th>
+              <th class="col-act" data-col-key="__act" :style="getColStyle('__act')">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -848,7 +931,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     />
                   </template>
                 </td>
-                <td class="col-act">
+                <td class="col-act" :style="getColStyle('__act')">
                   <button
                     type="button"
                     class="icon-btn danger"
@@ -941,10 +1024,10 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
     <!-- MODE 2: OBJECT ARRAY (2D Columnar Table) -->
     <template v-else-if="mode === 'object-array'">
       <div class="rt-table-scroll">
-        <table class="rt-table rt-table-2d" :class="{ 'has-custom-widths': hasCustomWidths }">
+        <table class="rt-table rt-table-2d" :style="tableWidthStyle">
           <thead>
             <tr>
-              <th class="col-idx" :style="getColStyle('__idx')">
+              <th class="col-idx" data-col-key="__idx" :style="getColStyle('__idx')">
                 <span>#</span>
                 <span
                   class="col-resize-handle"
@@ -958,6 +1041,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                 v-for="col in objectArrayColumns"
                 :key="col"
                 class="col-dynamic th-col-header"
+                :data-col-key="`col:${col}`"
                 :style="getColStyle(`col:${col}`)"
                 :title="fieldAliases[col]?.trim() ? `原始字段: ${col}` : col"
               >
@@ -981,7 +1065,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth(`col:${col}`)"
                 />
               </th>
-              <th class="col-act">
+              <th class="col-act" data-col-key="__act" :style="getColStyle('__act')">
                 <button
                   type="button"
                   class="th-add-col"
@@ -1088,7 +1172,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     />
                   </template>
                 </td>
-                <td class="col-act">
+                <td class="col-act" :style="getColStyle('__act')">
                   <button
                     type="button"
                     class="icon-btn danger"
@@ -1178,10 +1262,10 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
     <!-- MODE 3: PRIMITIVE / MIXED ARRAY -->
     <template v-else>
       <div class="rt-table-scroll">
-        <table class="rt-table" :class="{ 'has-custom-widths': hasCustomWidths }">
+        <table class="rt-table" :style="tableWidthStyle">
           <thead>
             <tr>
-              <th class="col-idx" :style="getColStyle('__idx')">
+              <th class="col-idx" data-col-key="__idx" :style="getColStyle('__idx')">
                 <span>索引</span>
                 <span
                   class="col-resize-handle"
@@ -1191,7 +1275,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth('__idx')"
                 />
               </th>
-              <th class="col-type" :style="getColStyle('__type')">
+              <th class="col-type" data-col-key="__type" :style="getColStyle('__type')">
                 <span>类型</span>
                 <span
                   class="col-resize-handle"
@@ -1201,7 +1285,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth('__type')"
                 />
               </th>
-              <th class="col-val" :style="getColStyle('__val')">
+              <th class="col-val" data-col-key="__val" :style="getColStyle('__val')">
                 <span>值 (Value)</span>
                 <span
                   class="col-resize-handle"
@@ -1211,7 +1295,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth('__val')"
                 />
               </th>
-              <th class="col-act">操作</th>
+              <th class="col-act" data-col-key="__act" :style="getColStyle('__act')">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -1311,7 +1395,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     />
                   </template>
                 </td>
-                <td class="col-act">
+                <td class="col-act" :style="getColStyle('__act')">
                   <button
                     type="button"
                     class="icon-btn danger"
@@ -1644,11 +1728,6 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   border-collapse: separate;
   border-spacing: 0;
   font-size: 13px;
-}
-
-.rt-table.has-custom-widths {
-  width: max-content;
-  min-width: 100%;
 }
 
 .rt-table thead th {
