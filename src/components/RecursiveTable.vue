@@ -14,6 +14,8 @@ import {
   RotateCcw,
   Eye,
   EyeOff,
+  Check,
+  X,
 } from 'lucide-vue-next'
 import type { ExpandSignal, PathSegment, ValueType } from '../types/config'
 import {
@@ -302,21 +304,77 @@ function deleteObjectKey(key: string) {
   emit('update:modelValue', next)
 }
 
-function addObjectKey() {
-  if (!isPlainObject(props.modelValue)) return
-  const next = deepClone(props.modelValue)
-  let idx = 1
-  let candidate = 'newField'
-  while (Object.prototype.hasOwnProperty.call(next, candidate)) {
-    candidate = `newField_${idx++}`
+function createDefaultValue(type: ValueType, rawVal = ''): unknown {
+  switch (type) {
+    case 'number': {
+      if (rawVal.trim() === '') return 0
+      const n = Number(rawVal)
+      return Number.isFinite(n) ? n : 0
+    }
+    case 'boolean':
+      return rawVal === 'true'
+    case 'null':
+      return null
+    case 'object':
+      return {}
+    case 'array':
+      return []
+    default:
+      return rawVal
   }
-  next[candidate] = ''
+}
+
+// --- Plain Object Add Field ---
+const addingField = ref(false)
+const newFieldName = ref('')
+const newFieldType = ref<ValueType>('string')
+const newFieldInitial = ref('')
+
+function openAddField() {
+  addingField.value = true
+  newFieldName.value = ''
+  newFieldType.value = 'string'
+  newFieldInitial.value = ''
+}
+
+function cancelAddField() {
+  addingField.value = false
+  newFieldName.value = ''
+  newFieldInitial.value = ''
+}
+
+function confirmAddObjectKey() {
+  if (!isPlainObject(props.modelValue)) return
+  const key = newFieldName.value.trim()
+  if (!key) {
+    keyError.value = '请输入字段名'
+    setTimeout(() => {
+      if (keyError.value === '请输入字段名') keyError.value = null
+    }, 2200)
+    return
+  }
+  if (Object.prototype.hasOwnProperty.call(props.modelValue, key)) {
+    keyError.value = `键名 "${key}" 已存在`
+    setTimeout(() => {
+      if (keyError.value === `键名 "${key}" 已存在`) keyError.value = null
+    }, 2500)
+    return
+  }
+  keyError.value = null
+  const next = deepClone(props.modelValue)
+  const val = createDefaultValue(newFieldType.value, newFieldInitial.value)
+  next[key] = val
+  if (isContainer(val)) {
+    expandedKeys[key] = true
+  }
+  cancelAddField()
   emit('update:modelValue', next)
 }
 
 // --- Object Array Mutations ---
 const addingColumn = ref(false)
 const newColumnName = ref('')
+const newColumnType = ref<ValueType>('string')
 
 function updateCell(rowIdx: number, col: string, nextVal: unknown) {
   if (!Array.isArray(props.modelValue)) return
@@ -336,12 +394,7 @@ function addObjectArrayRow() {
   for (const col of allRawFields.value) {
     const sample = firstRow?.[col]
     const t = getValueType(sample)
-    if (t === 'number') template[col] = 0
-    else if (t === 'boolean') template[col] = false
-    else if (t === 'object') template[col] = {}
-    else if (t === 'array') template[col] = []
-    else if (t === 'null') template[col] = null
-    else template[col] = ''
+    template[col] = createDefaultValue(t)
   }
   next.push(template)
   emit('update:modelValue', next)
@@ -354,22 +407,66 @@ function deleteArrayRow(rowIdx: number) {
   emit('update:modelValue', next)
 }
 
+function openAddColumn() {
+  addingColumn.value = true
+  newColumnName.value = ''
+  newColumnType.value = 'string'
+}
+
+function cancelAddColumn() {
+  addingColumn.value = false
+  newColumnName.value = ''
+}
+
 function confirmAddColumn() {
   const col = newColumnName.value.trim()
   if (!col || !isObjectArray(props.modelValue)) {
-    addingColumn.value = false
-    newColumnName.value = ''
+    cancelAddColumn()
     return
   }
+  if (allRawFields.value.includes(col)) {
+    keyError.value = `字段列 "${col}" 已存在`
+    setTimeout(() => {
+      if (keyError.value === `字段列 "${col}" 已存在`) keyError.value = null
+    }, 2500)
+    return
+  }
+  keyError.value = null
   const next = deepClone(props.modelValue)
   for (const row of next) {
     if (!Object.prototype.hasOwnProperty.call(row, col)) {
-      row[col] = ''
+      row[col] = createDefaultValue(newColumnType.value)
     }
   }
-  addingColumn.value = false
-  newColumnName.value = ''
+  cancelAddColumn()
   emit('update:modelValue', next)
+}
+
+function deleteObjectArrayColumn(col: string) {
+  if (!isObjectArray(props.modelValue)) return
+  const next = deepClone(props.modelValue)
+  for (const row of next) {
+    delete row[col]
+  }
+  delete hiddenFields[col]
+  delete fieldAliases[col]
+  for (const cellKey of Object.keys(expandedCells)) {
+    if (cellKey.endsWith(`::${col}`)) {
+      delete expandedCells[cellKey]
+    }
+  }
+  if (customOrder.value.length > 0) {
+    customOrder.value = customOrder.value.filter((f) => f !== col)
+  }
+  emit('update:modelValue', next)
+}
+
+function deleteFieldFromConfig(field: string) {
+  if (mode.value === 'object') {
+    deleteObjectKey(field)
+  } else if (mode.value === 'object-array') {
+    deleteObjectArrayColumn(field)
+  }
 }
 
 // --- Primitive / Mixed Array Mutations ---
@@ -505,6 +602,14 @@ function onNumberInput(raw: string, fallback: number): number {
               @click="moveField(field, 1)"
             >
               <ArrowDown :size="12" />
+            </button>
+            <button
+              type="button"
+              class="order-btn danger"
+              title="删除该字段"
+              @click="deleteFieldFromConfig(field)"
+            >
+              <Trash2 :size="12" />
             </button>
           </div>
         </div>
@@ -683,9 +788,46 @@ function onNumberInput(raw: string, fallback: number): number {
         </table>
       </div>
       <div class="rt-footer">
-        <button type="button" class="add-btn" @click="addObjectKey">
+        <button v-if="!addingField" type="button" class="add-btn" @click="openAddField">
           <Plus :size="14" /> 添加字段
         </button>
+        <div v-else class="inline-creator">
+          <input
+            v-model="newFieldName"
+            type="text"
+            class="creator-input"
+            placeholder="字段名 (Key)"
+            autofocus
+            @keydown.enter="confirmAddObjectKey"
+            @keydown.esc="cancelAddField"
+          />
+          <select v-model="newFieldType" class="creator-select">
+            <option v-for="t in VALUE_TYPES" :key="t" :value="t">{{ t }}</option>
+          </select>
+          <select
+            v-if="newFieldType === 'boolean'"
+            v-model="newFieldInitial"
+            class="creator-select"
+          >
+            <option value="false">false</option>
+            <option value="true">true</option>
+          </select>
+          <input
+            v-else-if="newFieldType === 'string' || newFieldType === 'number'"
+            v-model="newFieldInitial"
+            :type="newFieldType === 'number' ? 'number' : 'text'"
+            class="creator-input val"
+            :placeholder="newFieldType === 'number' ? '初始数值 (默认 0)' : '初始值 (选填)'"
+            @keydown.enter="confirmAddObjectKey"
+            @keydown.esc="cancelAddField"
+          />
+          <button type="button" class="creator-btn confirm" @click="confirmAddObjectKey">
+            <Check :size="13" /> 添加
+          </button>
+          <button type="button" class="creator-btn" @click="cancelAddField">
+            <X :size="13" /> 取消
+          </button>
+        </div>
       </div>
     </template>
 
@@ -699,33 +841,31 @@ function onNumberInput(raw: string, fallback: number): number {
               <th
                 v-for="col in objectArrayColumns"
                 :key="col"
-                class="col-dynamic"
+                class="col-dynamic th-col-header"
                 :title="fieldAliases[col]?.trim() ? `原始字段: ${col}` : col"
               >
-                <span>{{ getFieldLabel(col) }}</span>
-                <span v-if="fieldAliases[col]?.trim()" class="th-raw-key">{{ col }}</span>
+                <div class="th-col-inner">
+                  <span class="th-col-label">{{ getFieldLabel(col) }}</span>
+                  <span v-if="fieldAliases[col]?.trim()" class="th-raw-key">{{ col }}</span>
+                  <button
+                    type="button"
+                    class="th-del-col"
+                    :title="`删除字段列 ${col}`"
+                    @click="deleteObjectArrayColumn(col)"
+                  >
+                    <Trash2 :size="12" />
+                  </button>
+                </div>
               </th>
               <th class="col-act">
                 <button
-                  v-if="!addingColumn"
                   type="button"
                   class="th-add-col"
-                  title="新增列"
-                  @click="addingColumn = true"
+                  title="新增字段列"
+                  @click="openAddColumn"
                 >
                   <Columns3 :size="13" /> +列
                 </button>
-                <div v-else class="add-col-inline">
-                  <input
-                    v-model="newColumnName"
-                    class="cell-input"
-                    placeholder="列名"
-                    autofocus
-                    @keydown.enter="confirmAddColumn"
-                    @keydown.esc="addingColumn = false"
-                    @blur="confirmAddColumn"
-                  />
-                </div>
               </th>
             </tr>
           </thead>
@@ -876,10 +1016,33 @@ function onNumberInput(raw: string, fallback: number): number {
           </tbody>
         </table>
       </div>
-      <div class="rt-footer">
+      <div class="rt-footer rt-footer-flex">
         <button type="button" class="add-btn" @click="addObjectArrayRow">
           <Plus :size="14" /> 添加行
         </button>
+        <button v-if="!addingColumn" type="button" class="add-btn" @click="openAddColumn">
+          <Columns3 :size="14" /> 添加字段(列)
+        </button>
+        <div v-else class="inline-creator">
+          <input
+            v-model="newColumnName"
+            type="text"
+            class="creator-input"
+            placeholder="新字段列名"
+            autofocus
+            @keydown.enter="confirmAddColumn"
+            @keydown.esc="cancelAddColumn"
+          />
+          <select v-model="newColumnType" class="creator-select">
+            <option v-for="t in VALUE_TYPES" :key="t" :value="t">{{ t }}</option>
+          </select>
+          <button type="button" class="creator-btn confirm" @click="confirmAddColumn">
+            <Check :size="13" /> 添加列
+          </button>
+          <button type="button" class="creator-btn" @click="cancelAddColumn">
+            <X :size="13" /> 取消
+          </button>
+        </div>
       </div>
     </template>
 
@@ -1290,6 +1453,12 @@ function onNumberInput(raw: string, fallback: number): number {
   cursor: not-allowed;
 }
 
+.order-btn.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
 .rt-table-scroll {
   overflow: auto;
   max-height: calc(100vh - 245px);
@@ -1347,11 +1516,42 @@ function onNumberInput(raw: string, fallback: number): number {
 }
 
 .th-raw-key {
-  margin-left: 5px;
+  margin-left: 4px;
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 400;
   color: #94a3b8;
+}
+
+.th-col-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.th-del-col {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 2px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.35;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.th-col-header:hover .th-del-col {
+  opacity: 1;
+}
+
+.th-del-col:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .rt-table td {
@@ -1697,6 +1897,82 @@ function onNumberInput(raw: string, fallback: number): number {
   padding: 8px 12px;
   background: var(--surface-subtle);
   border-top: 1px solid var(--border-light);
+}
+
+.rt-footer-flex {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-creator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.creator-input {
+  width: 150px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.creator-input.val {
+  width: 170px;
+}
+
+.creator-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.creator-select {
+  padding: 5px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.creator-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.creator-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.creator-btn.confirm {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+
+.creator-btn.confirm:hover {
+  background: var(--primary-dark);
+  color: #fff;
 }
 
 .add-btn {
