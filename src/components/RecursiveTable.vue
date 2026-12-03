@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   ChevronRight,
   ChevronDown,
@@ -68,6 +68,64 @@ const showTypeCol = ref(true)
 const hiddenFields = reactive<Record<string, boolean>>({})
 const fieldAliases = reactive<Record<string, string>>({})
 const customOrder = ref<string[]>([])
+const columnWidths = reactive<Record<string, number>>({})
+const resizingCol = ref<string | null>(null)
+let activeResizeCleanup: (() => void) | null = null
+
+const hasCustomWidths = computed(() => Object.keys(columnWidths).length > 0)
+
+function getColStyle(colKey: string): Record<string, string> | undefined {
+  const w = columnWidths[colKey]
+  if (w === undefined) return undefined
+  return {
+    width: `${w}px`,
+    minWidth: `${w}px`,
+    maxWidth: `${w}px`,
+  }
+}
+
+function startColResize(colKey: string, event: MouseEvent, minWidth = 80) {
+  event.preventDefault()
+  event.stopPropagation()
+  const handle = event.currentTarget as HTMLElement | null
+  const th = handle?.closest('th')
+  if (!th) return
+
+  const startX = event.clientX
+  const startWidth = th.getBoundingClientRect().width
+  resizingCol.value = colKey
+
+  const prevCursor = document.body.style.cursor
+  const prevUserSelect = document.body.style.userSelect
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+
+  const onMouseMove = (moveEvent: MouseEvent) => {
+    const delta = moveEvent.clientX - startX
+    columnWidths[colKey] = Math.max(minWidth, Math.round(startWidth + delta))
+  }
+
+  const cleanup = () => {
+    window.removeEventListener('mousemove', onMouseMove)
+    window.removeEventListener('mouseup', cleanup)
+    resizingCol.value = null
+    document.body.style.cursor = prevCursor
+    document.body.style.userSelect = prevUserSelect
+    activeResizeCleanup = null
+  }
+
+  activeResizeCleanup = cleanup
+  window.addEventListener('mousemove', onMouseMove)
+  window.addEventListener('mouseup', cleanup)
+}
+
+function resetColWidth(colKey: string) {
+  delete columnWidths[colKey]
+}
+
+onBeforeUnmount(() => {
+  activeResizeCleanup?.()
+})
 
 const allRawFields = computed<string[]>(() => {
   if (mode.value === 'object' && isPlainObject(props.modelValue)) {
@@ -118,7 +176,8 @@ const hasCustomDisplay = computed(() => {
     hiddenCount.value > 0 ||
     hasAlias ||
     customOrder.value.length > 0 ||
-    !showTypeCol.value
+    !showTypeCol.value ||
+    hasCustomWidths.value
   )
 })
 
@@ -162,6 +221,9 @@ function resetFieldDisplay() {
   showAllFields()
   for (const key of Object.keys(fieldAliases)) {
     delete fieldAliases[key]
+  }
+  for (const key of Object.keys(columnWidths)) {
+    delete columnWidths[key]
   }
   customOrder.value = []
   showTypeCol.value = true
@@ -450,6 +512,7 @@ function deleteObjectArrayColumn(col: string) {
   }
   delete hiddenFields[col]
   delete fieldAliases[col]
+  delete columnWidths[`col:${col}`]
   for (const cellKey of Object.keys(expandedCells)) {
     if (cellKey.endsWith(`::${col}`)) {
       delete expandedCells[cellKey]
@@ -624,12 +687,39 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
     <!-- MODE 1: PLAIN OBJECT (Key-Value Table) -->
     <template v-if="mode === 'object'">
       <div class="rt-table-scroll">
-        <table class="rt-table">
+        <table class="rt-table" :class="{ 'has-custom-widths': hasCustomWidths }">
           <thead>
             <tr>
-              <th class="col-key">键名 (Key)</th>
-              <th v-if="showTypeCol" class="col-type">类型</th>
-              <th class="col-val">值 (Value)</th>
+              <th class="col-key" :style="getColStyle('__key')">
+                <span>键名 (Key)</span>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === '__key' }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize('__key', $event, 120)"
+                  @dblclick.stop="resetColWidth('__key')"
+                />
+              </th>
+              <th v-if="showTypeCol" class="col-type" :style="getColStyle('__type')">
+                <span>类型</span>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === '__type' }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize('__type', $event, 76)"
+                  @dblclick.stop="resetColWidth('__type')"
+                />
+              </th>
+              <th class="col-val" :style="getColStyle('__val')">
+                <span>值 (Value)</span>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === '__val' }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize('__val', $event, 160)"
+                  @dblclick.stop="resetColWidth('__val')"
+                />
+              </th>
               <th class="col-act">操作</th>
             </tr>
           </thead>
@@ -645,7 +735,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
             </tr>
             <template v-for="[key, val] in objectEntries" :key="key">
               <tr class="rt-row" :class="`status-${rowStatus(key, val)}`">
-                <td class="col-key">
+                <td class="col-key" :style="getColStyle('__key')">
                   <div class="key-cell">
                     <span
                       v-if="rowStatus(key, val) !== 'unchanged'"
@@ -673,7 +763,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     </div>
                   </div>
                 </td>
-                <td v-if="showTypeCol" class="col-type">
+                <td v-if="showTypeCol" class="col-type" :style="getColStyle('__type')">
                   <select
                     class="type-select"
                     :class="`type-${getValueType(val)}`"
@@ -685,7 +775,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     <option v-for="t in VALUE_TYPES" :key="t" :value="t">{{ t }}</option>
                   </select>
                 </td>
-                <td class="col-val">
+                <td class="col-val" :style="getColStyle('__val')">
                   <!-- Nested Container: Collapsed by default, click to expand -->
                   <template v-if="isContainer(val)">
                     <button
@@ -851,14 +941,24 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
     <!-- MODE 2: OBJECT ARRAY (2D Columnar Table) -->
     <template v-else-if="mode === 'object-array'">
       <div class="rt-table-scroll">
-        <table class="rt-table rt-table-2d">
+        <table class="rt-table rt-table-2d" :class="{ 'has-custom-widths': hasCustomWidths }">
           <thead>
             <tr>
-              <th class="col-idx">#</th>
+              <th class="col-idx" :style="getColStyle('__idx')">
+                <span>#</span>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === '__idx' }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize('__idx', $event, 48)"
+                  @dblclick.stop="resetColWidth('__idx')"
+                />
+              </th>
               <th
                 v-for="col in objectArrayColumns"
                 :key="col"
                 class="col-dynamic th-col-header"
+                :style="getColStyle(`col:${col}`)"
                 :title="fieldAliases[col]?.trim() ? `原始字段: ${col}` : col"
               >
                 <div class="th-col-inner">
@@ -873,6 +973,13 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     <Trash2 :size="12" />
                   </button>
                 </div>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === `col:${col}` }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize(`col:${col}`, $event, 84)"
+                  @dblclick.stop="resetColWidth(`col:${col}`)"
+                />
               </th>
               <th class="col-act">
                 <button
@@ -899,13 +1006,14 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
               :key="rowIdx"
             >
               <tr class="rt-row" :class="`status-${rowStatus(rowIdx, row)}`">
-                <td class="col-idx">
+                <td class="col-idx" :style="getColStyle('__idx')">
                   <span class="idx-badge">{{ rowIdx }}</span>
                 </td>
                 <td
                   v-for="col in objectArrayColumns"
                   :key="col"
                   class="col-dynamic"
+                  :style="getColStyle(`col:${col}`)"
                   :class="`cell-status-${cellStatus(rowIdx, col, row[col])}`"
                 >
                   <!-- Nested Container in 2D Cell -->
@@ -1070,12 +1178,39 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
     <!-- MODE 3: PRIMITIVE / MIXED ARRAY -->
     <template v-else>
       <div class="rt-table-scroll">
-        <table class="rt-table">
+        <table class="rt-table" :class="{ 'has-custom-widths': hasCustomWidths }">
           <thead>
             <tr>
-              <th class="col-idx">索引</th>
-              <th class="col-type">类型</th>
-              <th class="col-val">值 (Value)</th>
+              <th class="col-idx" :style="getColStyle('__idx')">
+                <span>索引</span>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === '__idx' }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize('__idx', $event, 54)"
+                  @dblclick.stop="resetColWidth('__idx')"
+                />
+              </th>
+              <th class="col-type" :style="getColStyle('__type')">
+                <span>类型</span>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === '__type' }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize('__type', $event, 76)"
+                  @dblclick.stop="resetColWidth('__type')"
+                />
+              </th>
+              <th class="col-val" :style="getColStyle('__val')">
+                <span>值 (Value)</span>
+                <span
+                  class="col-resize-handle"
+                  :class="{ resizing: resizingCol === '__val' }"
+                  title="拖拽调整列宽，双击恢复默认"
+                  @mousedown="startColResize('__val', $event, 160)"
+                  @dblclick.stop="resetColWidth('__val')"
+                />
+              </th>
               <th class="col-act">操作</th>
             </tr>
           </thead>
@@ -1085,7 +1220,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
             </tr>
             <template v-for="(item, idx) in arrayItems" :key="idx">
               <tr class="rt-row" :class="`status-${rowStatus(idx, item)}`">
-                <td class="col-idx">
+                <td class="col-idx" :style="getColStyle('__idx')">
                   <div class="key-cell">
                     <span
                       v-if="rowStatus(idx, item) !== 'unchanged'"
@@ -1095,7 +1230,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     <span class="idx-badge">{{ idx }}</span>
                   </div>
                 </td>
-                <td class="col-type">
+                <td class="col-type" :style="getColStyle('__type')">
                   <select
                     class="type-select"
                     :class="`type-${getValueType(item)}`"
@@ -1110,7 +1245,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     <option v-for="t in VALUE_TYPES" :key="t" :value="t">{{ t }}</option>
                   </select>
                 </td>
-                <td class="col-val">
+                <td class="col-val" :style="getColStyle('__val')">
                   <template v-if="isContainer(item)">
                     <button
                       type="button"
@@ -1234,6 +1369,9 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 }
 
 .rt-wrapper.rt-nested {
+  position: relative;
+  z-index: 1;
+  isolation: isolate;
   border-radius: 8px;
   border-color: var(--border-strong);
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
@@ -1508,18 +1646,63 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   font-size: 13px;
 }
 
+.rt-table.has-custom-widths {
+  width: max-content;
+  min-width: 100%;
+}
+
 .rt-table thead th {
   position: sticky;
   top: 0;
   z-index: 4;
+  height: 36px;
   text-align: left;
-  padding: 9px 12px;
+  padding: 0 12px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-muted);
   background: var(--surface-subtle);
-  box-shadow: inset 0 -1px 0 var(--border), 0 1px 3px rgba(15, 23, 42, 0.04);
+  box-shadow: inset -1px 0 0 var(--border-light), inset 0 -1px 0 var(--border),
+    0 1px 3px rgba(15, 23, 42, 0.04);
   white-space: nowrap;
+}
+
+.rt-table thead th:last-child {
+  box-shadow: inset 0 -1px 0 var(--border), 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  width: 7px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 10;
+  touch-action: none;
+}
+
+.col-resize-handle::after {
+  content: '';
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: transparent;
+  transition: background-color 0.15s ease, top 0.15s ease, bottom 0.15s ease;
+}
+
+.rt-table thead th:hover .col-resize-handle::after {
+  background: var(--border-strong);
+}
+
+.col-resize-handle:hover::after,
+.col-resize-handle.resizing::after {
+  top: 0;
+  bottom: 0;
+  background: var(--primary);
 }
 
 .rt-table thead th:first-child {
@@ -1560,6 +1743,14 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.th-col-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .th-del-col {
@@ -1591,6 +1782,10 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   padding: 6px 10px;
   border-bottom: 1px solid var(--border-light);
   vertical-align: middle;
+}
+
+.rt-table tr.rt-row td {
+  overflow: hidden;
 }
 
 .rt-row:hover {
@@ -1878,11 +2073,13 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   padding: 10px 14px 12px 24px !important;
   border-left: 3px solid var(--primary);
   border-bottom: 1px solid var(--border);
+  overflow: visible;
 }
 
 .nested-header {
   position: sticky;
-  top: 34px;
+  top: 36px;
+  left: 0;
   z-index: 3;
   display: flex;
   align-items: center;
@@ -1893,9 +2090,17 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   background: rgba(248, 250, 252, 0.96);
   backdrop-filter: blur(4px);
   border: 1px solid var(--border-light);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 
 .nested-path-tag {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: calc(100% - 120px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
