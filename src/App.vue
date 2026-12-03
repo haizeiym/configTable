@@ -12,10 +12,12 @@ import {
   ChevronsDownUp,
   FileJson,
   Check,
+  Globe,
 } from 'lucide-vue-next'
 import RecursiveTable from './components/RecursiveTable.vue'
 import CodeEditorView from './components/CodeEditorView.vue'
 import DiffView from './components/DiffView.vue'
+import ImportModal from './components/ImportModal.vue'
 import { SAMPLE_CONFIGS } from './data/samples'
 import type { ConfigFormat, ExpandSignal, PathSegment, SampleConfig, ViewMode } from './types/config'
 import {
@@ -42,6 +44,8 @@ const rawText = ref<string>(initialSample.content)
 const parseError = ref<string | null>(initialParsed.ok ? null : initialParsed.error)
 
 const expandSignal = ref<ExpandSignal>({ mode: 'collapse', version: 0 })
+const documentKey = ref(0)
+const importModalOpen = ref(false)
 const isDragging = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const toastMessage = ref<string | null>(null)
@@ -92,6 +96,7 @@ function loadContent(content: string, name: string, hint?: ConfigFormat) {
   format.value = parsed.format
   rawText.value = content
   originalRawText.value = content
+  documentKey.value++
 
   if (parsed.ok) {
     parseError.value = null
@@ -105,6 +110,11 @@ function loadContent(content: string, name: string, hint?: ConfigFormat) {
     currentData.value = null
     viewMode.value = 'code'
   }
+}
+
+function onModalImport(payload: { content: string; name: string; formatHint?: ConfigFormat }) {
+  loadContent(payload.content, payload.name, payload.formatHint)
+  showToast(`已导入：${payload.name}`)
 }
 
 function onSelectSample(sample: SampleConfig) {
@@ -271,7 +281,10 @@ function downloadFile() {
           @change="onFileChange"
         />
         <button type="button" class="btn primary" @click="triggerFileOpen">
-          <Upload :size="15" /> 打开文件
+          <Upload :size="15" /> 本地文件
+        </button>
+        <button type="button" class="btn" @click="importModalOpen = true">
+          <Globe :size="15" /> 在线 / 粘贴
         </button>
 
         <div class="sample-dropdown">
@@ -357,6 +370,7 @@ function downloadFile() {
     <main class="workspace-main">
       <RecursiveTable
         v-if="effectiveViewMode === 'table' && isTableCapable"
+        :key="documentKey"
         :model-value="currentData as Record<string, unknown> | unknown[]"
         :original-root="originalData"
         :expand-signal="expandSignal"
@@ -388,6 +402,13 @@ function downloadFile() {
         @accept-baseline="onAcceptBaseline"
       />
     </main>
+
+    <!-- Online URL / Paste Import Modal -->
+    <ImportModal
+      :open="importModalOpen"
+      @close="importModalOpen = false"
+      @import="onModalImport"
+    />
 
     <!-- Toast -->
     <Transition name="fade">

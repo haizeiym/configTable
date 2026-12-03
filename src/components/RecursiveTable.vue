@@ -8,6 +8,12 @@ import {
   Columns3,
   Braces,
   Brackets,
+  SlidersHorizontal,
+  ArrowUp,
+  ArrowDown,
+  RotateCcw,
+  Eye,
+  EyeOff,
 } from 'lucide-vue-next'
 import type { ExpandSignal, PathSegment, ValueType } from '../types/config'
 import {
@@ -53,9 +59,117 @@ const mode = computed<'object' | 'object-array' | 'array'>(() => {
   return 'array'
 })
 
-const objectEntries = computed(() => {
+// --- Customizable Field Display State ---
+const showFieldConfig = ref(false)
+const fieldSearch = ref('')
+const showTypeCol = ref(true)
+const hiddenFields = reactive<Record<string, boolean>>({})
+const fieldAliases = reactive<Record<string, string>>({})
+const customOrder = ref<string[]>([])
+
+const allRawFields = computed<string[]>(() => {
+  if (mode.value === 'object' && isPlainObject(props.modelValue)) {
+    return Object.keys(props.modelValue)
+  }
+  if (mode.value === 'object-array' && isObjectArray(props.modelValue)) {
+    const cols = new Set<string>()
+    for (const row of props.modelValue) {
+      for (const key of Object.keys(row)) {
+        cols.add(key)
+      }
+    }
+    return Array.from(cols)
+  }
+  return []
+})
+
+// Keep customOrder synced with newly added / removed fields
+const orderedFields = computed<string[]>(() => {
+  const raw = allRawFields.value
+  if (customOrder.value.length === 0) return raw
+  const rawSet = new Set(raw)
+  const kept = customOrder.value.filter((f) => rawSet.has(f))
+  const keptSet = new Set(kept)
+  const appended = raw.filter((f) => !keptSet.has(f))
+  return [...kept, ...appended]
+})
+
+const visibleFields = computed<string[]>(() =>
+  orderedFields.value.filter((f) => !hiddenFields[f]),
+)
+
+const filteredConfigFields = computed<string[]>(() => {
+  const q = fieldSearch.value.trim().toLowerCase()
+  if (!q) return orderedFields.value
+  return orderedFields.value.filter(
+    (f) => f.toLowerCase().includes(q) || (fieldAliases[f] || '').toLowerCase().includes(q),
+  )
+})
+
+const hiddenCount = computed(
+  () => orderedFields.value.filter((f) => hiddenFields[f]).length,
+)
+
+const hasCustomDisplay = computed(() => {
+  const hasAlias = Object.values(fieldAliases).some((v) => v.trim().length > 0)
+  return (
+    hiddenCount.value > 0 ||
+    hasAlias ||
+    customOrder.value.length > 0 ||
+    !showTypeCol.value
+  )
+})
+
+function getFieldLabel(field: string): string {
+  const alias = fieldAliases[field]?.trim()
+  return alias || field
+}
+
+function toggleFieldVisible(field: string) {
+  if (hiddenFields[field]) {
+    delete hiddenFields[field]
+  } else {
+    hiddenFields[field] = true
+  }
+}
+
+function showAllFields() {
+  for (const key of Object.keys(hiddenFields)) {
+    delete hiddenFields[key]
+  }
+}
+
+function invertFields() {
+  for (const f of orderedFields.value) {
+    if (hiddenFields[f]) delete hiddenFields[f]
+    else hiddenFields[f] = true
+  }
+}
+
+function moveField(field: string, delta: -1 | 1) {
+  const list = [...orderedFields.value]
+  const idx = list.indexOf(field)
+  const targetIdx = idx + delta
+  if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return
+  const [item] = list.splice(idx, 1)
+  list.splice(targetIdx, 0, item)
+  customOrder.value = list
+}
+
+function resetFieldDisplay() {
+  showAllFields()
+  for (const key of Object.keys(fieldAliases)) {
+    delete fieldAliases[key]
+  }
+  customOrder.value = []
+  showTypeCol.value = true
+  fieldSearch.value = ''
+}
+
+const objectEntries = computed<[string, unknown][]>(() => {
   if (!isPlainObject(props.modelValue)) return []
-  return Object.entries(props.modelValue)
+  const obj = props.modelValue
+  return visibleFields.value.map((k) => [k, obj[k]])
 })
 
 const arrayItems = computed(() => {
@@ -63,16 +177,7 @@ const arrayItems = computed(() => {
   return props.modelValue
 })
 
-const objectArrayColumns = computed(() => {
-  if (!isObjectArray(props.modelValue)) return []
-  const cols = new Set<string>()
-  for (const row of props.modelValue) {
-    for (const key of Object.keys(row)) {
-      cols.add(key)
-    }
-  }
-  return Array.from(cols)
-})
+const objectArrayColumns = computed(() => visibleFields.value)
 
 // React to global expand/collapse all signal
 watch(
@@ -86,7 +191,7 @@ watch(
       }
     } else if (mode.value === 'object-array' && isObjectArray(props.modelValue)) {
       props.modelValue.forEach((row, rIdx) => {
-        for (const col of objectArrayColumns.value) {
+        for (const col of allRawFields.value) {
           if (isContainer(row[col])) {
             expandedCells[`${rIdx}::${col}`] = shouldExpand
           }
@@ -159,6 +264,13 @@ function commitKeyRename(oldKey: string) {
     expandedKeys[rawNewKey] = true
     delete expandedKeys[oldKey]
   }
+  if (fieldAliases[oldKey]) {
+    fieldAliases[rawNewKey] = fieldAliases[oldKey]
+    delete fieldAliases[oldKey]
+  }
+  if (customOrder.value.length > 0) {
+    customOrder.value = customOrder.value.map((f) => (f === oldKey ? rawNewKey : f))
+  }
   emit('update:modelValue', next)
 }
 
@@ -185,6 +297,8 @@ function deleteObjectKey(key: string) {
   const next = deepClone(props.modelValue)
   delete next[key]
   delete expandedKeys[key]
+  delete hiddenFields[key]
+  delete fieldAliases[key]
   emit('update:modelValue', next)
 }
 
@@ -219,7 +333,7 @@ function addObjectArrayRow() {
   const next = deepClone(props.modelValue)
   const template: Record<string, unknown> = {}
   const firstRow = props.modelValue[0]
-  for (const col of objectArrayColumns.value) {
+  for (const col of allRawFields.value) {
     const sample = firstRow?.[col]
     const t = getValueType(sample)
     if (t === 'number') template[col] = 0
@@ -295,6 +409,108 @@ function onNumberInput(raw: string, fallback: number): number {
   <div class="rt-wrapper" :class="{ 'rt-nested': depth > 0 }">
     <div v-if="keyError" class="rt-inline-error">{{ keyError }}</div>
 
+    <!-- Field Customization Bar (for Object & Object-Array tables) -->
+    <div v-if="(mode === 'object' || mode === 'object-array') && allRawFields.length > 0" class="rt-config-bar">
+      <button
+        type="button"
+        class="cfg-toggle-btn"
+        :class="{ active: showFieldConfig || hasCustomDisplay }"
+        @click="showFieldConfig = !showFieldConfig"
+      >
+        <SlidersHorizontal :size="13" />
+        <span>字段自定义展示</span>
+        <span class="cfg-count">{{ visibleFields.length }}/{{ allRawFields.length }}</span>
+      </button>
+
+      <span v-if="hiddenCount > 0" class="hidden-hint">
+        <EyeOff :size="12" /> 已隐藏 {{ hiddenCount }} 个字段
+        <button type="button" class="link-btn" @click="showAllFields">显示全部</button>
+      </span>
+
+      <button
+        v-if="hasCustomDisplay"
+        type="button"
+        class="cfg-reset-mini"
+        title="恢复默认展示设置"
+        @click="resetFieldDisplay"
+      >
+        <RotateCcw :size="12" /> 重置展示
+      </button>
+    </div>
+
+    <!-- Field Customization Panel -->
+    <div
+      v-if="showFieldConfig && (mode === 'object' || mode === 'object-array')"
+      class="cfg-panel"
+    >
+      <div class="cfg-panel-top">
+        <input
+          v-model="fieldSearch"
+          type="text"
+          class="cfg-search"
+          placeholder="搜索字段名或别名..."
+        />
+        <div class="cfg-quick-acts">
+          <label v-if="mode === 'object'" class="cfg-type-check">
+            <input v-model="showTypeCol" type="checkbox" />
+            <span>显示类型列</span>
+          </label>
+          <button type="button" class="cfg-mini-btn" @click="showAllFields">
+            <Eye :size="12" /> 全选
+          </button>
+          <button type="button" class="cfg-mini-btn" @click="invertFields">反选</button>
+          <button type="button" class="cfg-mini-btn" @click="resetFieldDisplay">
+            <RotateCcw :size="12" /> 恢复默认
+          </button>
+        </div>
+      </div>
+
+      <div class="cfg-field-list">
+        <div
+          v-for="(field, idx) in filteredConfigFields"
+          :key="field"
+          class="cfg-field-item"
+          :class="{ hidden: hiddenFields[field] }"
+        >
+          <label class="cfg-check-label">
+            <input
+              type="checkbox"
+              :checked="!hiddenFields[field]"
+              @change="toggleFieldVisible(field)"
+            />
+            <span class="cfg-field-raw" :title="field">{{ field }}</span>
+          </label>
+          <input
+            class="cfg-alias-input"
+            type="text"
+            :value="fieldAliases[field] ?? ''"
+            placeholder="自定义显示名称（选填）"
+            @input="fieldAliases[field] = ($event.target as HTMLInputElement).value"
+          />
+          <div class="cfg-order-btns">
+            <button
+              type="button"
+              class="order-btn"
+              title="上移"
+              :disabled="idx === 0"
+              @click="moveField(field, -1)"
+            >
+              <ArrowUp :size="12" />
+            </button>
+            <button
+              type="button"
+              class="order-btn"
+              title="下移"
+              :disabled="idx === filteredConfigFields.length - 1"
+              @click="moveField(field, 1)"
+            >
+              <ArrowDown :size="12" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- MODE 1: PLAIN OBJECT (Key-Value Table) -->
     <template v-if="mode === 'object'">
       <div class="rt-table-scroll">
@@ -302,14 +518,20 @@ function onNumberInput(raw: string, fallback: number): number {
           <thead>
             <tr>
               <th class="col-key">键名 (Key)</th>
-              <th class="col-type">类型</th>
+              <th v-if="showTypeCol" class="col-type">类型</th>
               <th class="col-val">值 (Value)</th>
               <th class="col-act">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-if="objectEntries.length === 0">
-              <td colspan="4" class="rt-empty">空对象，点击下方按钮添加字段</td>
+            <tr v-if="allRawFields.length === 0">
+              <td :colspan="showTypeCol ? 4 : 3" class="rt-empty">空对象，点击下方按钮添加字段</td>
+            </tr>
+            <tr v-else-if="objectEntries.length === 0">
+              <td :colspan="showTypeCol ? 4 : 3" class="rt-empty">
+                所有字段均已隐藏，
+                <button type="button" class="link-btn" @click="showAllFields">点击显示全部</button>
+              </td>
             </tr>
             <template v-for="[key, val] in objectEntries" :key="key">
               <tr class="rt-row" :class="`status-${rowStatus(key, val)}`">
@@ -321,17 +543,27 @@ function onNumberInput(raw: string, fallback: number): number {
                       :class="`dot-${rowStatus(key, val)}`"
                       :title="rowStatus(key, val) === 'added' ? '新增字段' : '已修改'"
                     />
-                    <input
-                      class="cell-input key-input"
-                      type="text"
-                      :value="getKeyDraft(key)"
-                      @input="onKeyInput(key, ($event.target as HTMLInputElement).value)"
-                      @blur="commitKeyRename(key)"
-                      @keydown.enter="($event.target as HTMLInputElement).blur()"
-                    />
+                    <div class="key-input-wrap">
+                      <span
+                        v-if="fieldAliases[key]?.trim()"
+                        class="alias-tag"
+                        :title="`原始键名: ${key}`"
+                      >
+                        {{ fieldAliases[key].trim() }}
+                      </span>
+                      <input
+                        class="cell-input key-input"
+                        :class="{ 'has-alias': !!fieldAliases[key]?.trim() }"
+                        type="text"
+                        :value="getKeyDraft(key)"
+                        @input="onKeyInput(key, ($event.target as HTMLInputElement).value)"
+                        @blur="commitKeyRename(key)"
+                        @keydown.enter="($event.target as HTMLInputElement).blur()"
+                      />
+                    </div>
                   </div>
                 </td>
-                <td class="col-type">
+                <td v-if="showTypeCol" class="col-type">
                   <select
                     class="type-select"
                     :class="`type-${getValueType(val)}`"
@@ -417,9 +649,9 @@ function onNumberInput(raw: string, fallback: number): number {
               </tr>
               <!-- Expanded Nested Sub-Table -->
               <tr v-if="isContainer(val) && expandedKeys[key]" class="rt-expanded-row">
-                <td colspan="4" class="rt-expanded-cell">
+                <td :colspan="showTypeCol ? 4 : 3" class="rt-expanded-cell">
                   <div class="nested-header">
-                    <span class="nested-path-tag">{{ key }}</span>
+                    <span class="nested-path-tag">{{ getFieldLabel(key) }}</span>
                     <span class="nested-kind-label">
                       {{ isObjectArray(val) ? '对象数组表格' : Array.isArray(val) ? '数组' : '嵌套对象' }}
                     </span>
@@ -452,8 +684,14 @@ function onNumberInput(raw: string, fallback: number): number {
           <thead>
             <tr>
               <th class="col-idx">#</th>
-              <th v-for="col in objectArrayColumns" :key="col" class="col-dynamic">
-                {{ col }}
+              <th
+                v-for="col in objectArrayColumns"
+                :key="col"
+                class="col-dynamic"
+                :title="fieldAliases[col]?.trim() ? `原始字段: ${col}` : col"
+              >
+                <span>{{ getFieldLabel(col) }}</span>
+                <span v-if="fieldAliases[col]?.trim()" class="th-raw-key">{{ col }}</span>
               </th>
               <th class="col-act">
                 <button
@@ -480,7 +718,17 @@ function onNumberInput(raw: string, fallback: number): number {
             </tr>
           </thead>
           <tbody>
-            <template v-for="(row, rowIdx) in (arrayItems as Record<string, unknown>[])" :key="rowIdx">
+            <tr v-if="objectArrayColumns.length === 0">
+              <td colspan="2" class="rt-empty">
+                所有列均已隐藏，
+                <button type="button" class="link-btn" @click="showAllFields">点击显示全部</button>
+              </td>
+            </tr>
+            <template
+              v-for="(row, rowIdx) in (arrayItems as Record<string, unknown>[])"
+              v-else
+              :key="rowIdx"
+            >
               <tr class="rt-row" :class="`status-${rowStatus(rowIdx, row)}`">
                 <td class="col-idx">
                   <span class="idx-badge">{{ rowIdx }}</span>
@@ -579,7 +827,7 @@ function onNumberInput(raw: string, fallback: number): number {
               >
                 <td :colspan="objectArrayColumns.length + 2" class="rt-expanded-cell">
                   <div class="nested-header">
-                    <span class="nested-path-tag">[{{ rowIdx }}].{{ expCol }}</span>
+                    <span class="nested-path-tag">[{{ rowIdx }}].{{ getFieldLabel(expCol) }}</span>
                     <span class="nested-kind-label">
                       {{
                         isObjectArray(row[expCol])
@@ -779,6 +1027,245 @@ function onNumberInput(raw: string, fallback: number): number {
   border-bottom: 1px solid rgba(220, 38, 38, 0.2);
 }
 
+/* Field Customization Bar & Panel */
+.rt-config-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border-light);
+  flex-wrap: wrap;
+}
+
+.cfg-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.cfg-toggle-btn:hover,
+.cfg-toggle-btn.active {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.cfg-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--primary-dark);
+}
+
+.hidden-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+  text-decoration: underline;
+}
+
+.cfg-reset-mini {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.cfg-reset-mini:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.cfg-panel {
+  padding: 10px 12px 12px;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-panel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cfg-search {
+  width: 220px;
+  padding: 5px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.cfg-search:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.cfg-quick-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cfg-type-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-right: 6px;
+  cursor: pointer;
+}
+
+.cfg-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.cfg-mini-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.cfg-field-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.cfg-field-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+}
+
+.cfg-field-item.hidden {
+  opacity: 0.58;
+  background: var(--surface-subtle);
+}
+
+.cfg-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 96px;
+  max-width: 130px;
+  cursor: pointer;
+}
+
+.cfg-check-label input {
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.cfg-field-raw {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cfg-alias-input {
+  flex: 1;
+  min-width: 80px;
+  padding: 3px 7px;
+  border: 1px solid var(--border-light);
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.cfg-alias-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  background: var(--surface);
+}
+
+.cfg-order-btns {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.order-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.order-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.order-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .rt-table-scroll {
   overflow-x: auto;
 }
@@ -798,6 +1285,14 @@ function onNumberInput(raw: string, fallback: number): number {
   background: var(--surface-subtle);
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
+}
+
+.th-raw-key {
+  margin-left: 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 400;
+  color: #94a3b8;
 }
 
 .rt-table td {
@@ -857,6 +1352,28 @@ function onNumberInput(raw: string, fallback: number): number {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.key-input-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.alias-tag {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary-dark);
+  padding: 0 8px;
+}
+
+.key-input.has-alias {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+  padding-top: 1px;
+  padding-bottom: 2px;
 }
 
 .change-dot {
