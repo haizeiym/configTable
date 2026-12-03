@@ -500,6 +500,11 @@ function onNumberInput(raw: string, fallback: number): number {
   const n = Number(raw)
   return Number.isFinite(n) ? n : fallback
 }
+
+function commitNullEdit(raw: string, updater: (val: string) => void) {
+  if (raw === '') return
+  updater(raw)
+}
 </script>
 
 <template>
@@ -729,7 +734,19 @@ function onNumberInput(raw: string, fallback: number): number {
                   </template>
                   <!-- Null -->
                   <template v-else-if="val === null || val === undefined">
-                    <span class="null-badge">null</span>
+                    <input
+                      class="cell-input null-empty-input"
+                      type="text"
+                      value=""
+                      aria-label="空值 (null)"
+                      title="空值 (null)，点击可直接输入内容"
+                      @change="
+                        commitNullEdit(($event.target as HTMLInputElement).value, (next) =>
+                          updateObjectValue(key, next),
+                        )
+                      "
+                      @keydown.enter="($event.target as HTMLInputElement).blur()"
+                    />
                   </template>
                   <!-- String -->
                   <template v-else>
@@ -941,13 +958,17 @@ function onNumberInput(raw: string, fallback: number): number {
                   </template>
                   <template v-else-if="row[col] === null || row[col] === undefined">
                     <input
-                      class="cell-input null-placeholder"
+                      class="cell-input null-empty-input"
                       type="text"
-                      placeholder="null"
                       value=""
+                      aria-label="空值 (null)"
+                      title="空值 (null)，点击可直接输入内容"
                       @change="
-                        updateCell(rowIdx, col, ($event.target as HTMLInputElement).value)
+                        commitNullEdit(($event.target as HTMLInputElement).value, (next) =>
+                          updateCell(rowIdx, col, next),
+                        )
                       "
+                      @keydown.enter="($event.target as HTMLInputElement).blur()"
                     />
                   </template>
                   <template v-else>
@@ -1132,7 +1153,19 @@ function onNumberInput(raw: string, fallback: number): number {
                     />
                   </template>
                   <template v-else-if="item === null || item === undefined">
-                    <span class="null-badge">null</span>
+                    <input
+                      class="cell-input null-empty-input"
+                      type="text"
+                      value=""
+                      aria-label="空值 (null)"
+                      title="空值 (null)，点击可直接输入内容"
+                      @change="
+                        commitNullEdit(($event.target as HTMLInputElement).value, (next) =>
+                          updateArrayItem(idx, next),
+                        )
+                      "
+                      @keydown.enter="($event.target as HTMLInputElement).blur()"
+                    />
                   </template>
                   <template v-else>
                     <input
@@ -1693,9 +1726,27 @@ function onNumberInput(raw: string, fallback: number): number {
   color: #0369a1;
 }
 
-.null-placeholder::placeholder {
-  color: #94a3b8;
-  font-style: italic;
+.null-empty-input {
+  min-height: 29px;
+  border: 1px dashed rgba(148, 163, 184, 0.34);
+  background: linear-gradient(
+    135deg,
+    rgba(248, 250, 252, 0.9) 0%,
+    rgba(241, 245, 249, 0.55) 100%
+  );
+  transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+}
+
+.null-empty-input:hover {
+  border-color: rgba(37, 99, 235, 0.38);
+  background: rgba(239, 246, 255, 0.38);
+}
+
+.null-empty-input:focus {
+  border-style: solid;
+  border-color: var(--primary);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px var(--primary-soft);
 }
 
 .type-select {
@@ -1755,17 +1806,6 @@ function onNumberInput(raw: string, fallback: number): number {
 .bool-pill.on {
   background: #ede9fe;
   color: #6d28d9;
-}
-
-.null-badge {
-  display: inline-block;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-style: italic;
-  color: #64748b;
-  background: #f1f5f9;
-  padding: 2px 8px;
-  border-radius: 6px;
 }
 
 .collapse-trigger {

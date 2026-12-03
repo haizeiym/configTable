@@ -9,6 +9,7 @@ export const SAMPLE_CONFIGS: SampleConfig[] = [
     content: `appName: ConfigTable Gateway
 version: 2.4.0
 debug: false
+proxyUrl: null
 server:
   host: 0.0.0.0
   port: 8080
@@ -95,6 +96,7 @@ tags:
           name: '苏婉清',
           role: 'Product Designer',
           active: false,
+          remark: null,
           profile: {
             email: 'wanqing@example.com',
             location: 'Shenzhen',
