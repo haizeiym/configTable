@@ -25,7 +25,7 @@ import {
   isObjectArray,
   isPlainObject,
 } from '../utils/parser'
-import { getPathChangeStatus } from '../utils/diff'
+import { formatPath, getPathChangeStatus } from '../utils/diff'
 
 defineOptions({ name: 'RecursiveTable' })
 
@@ -651,10 +651,22 @@ function onNumberInput(raw: string, fallback: number): number {
               <tr v-if="isContainer(val) && expandedKeys[key]" class="rt-expanded-row">
                 <td :colspan="showTypeCol ? 4 : 3" class="rt-expanded-cell">
                   <div class="nested-header">
-                    <span class="nested-path-tag">{{ getFieldLabel(key) }}</span>
+                    <span class="nested-path-tag" :title="formatPath([...path, key])">
+                      {{ formatPath([...path, key]) }}
+                      <template v-if="fieldAliases[key]?.trim()">
+                        ({{ fieldAliases[key].trim() }})
+                      </template>
+                    </span>
                     <span class="nested-kind-label">
                       {{ isObjectArray(val) ? '对象数组表格' : Array.isArray(val) ? '数组' : '嵌套对象' }}
                     </span>
+                    <button
+                      type="button"
+                      class="nested-close-btn"
+                      @click="toggleExpandKey(key)"
+                    >
+                      收起
+                    </button>
                   </div>
                   <RecursiveTable
                     :model-value="val"
@@ -827,7 +839,12 @@ function onNumberInput(raw: string, fallback: number): number {
               >
                 <td :colspan="objectArrayColumns.length + 2" class="rt-expanded-cell">
                   <div class="nested-header">
-                    <span class="nested-path-tag">[{{ rowIdx }}].{{ getFieldLabel(expCol) }}</span>
+                    <span class="nested-path-tag" :title="formatPath([...path, rowIdx, expCol])">
+                      {{ formatPath([...path, rowIdx, expCol]) }}
+                      <template v-if="fieldAliases[expCol]?.trim()">
+                        ({{ fieldAliases[expCol].trim() }})
+                      </template>
+                    </span>
                     <span class="nested-kind-label">
                       {{
                         isObjectArray(row[expCol])
@@ -977,10 +994,17 @@ function onNumberInput(raw: string, fallback: number): number {
               <tr v-if="isContainer(item) && expandedKeys[String(idx)]" class="rt-expanded-row">
                 <td colspan="4" class="rt-expanded-cell">
                   <div class="nested-header">
-                    <span class="nested-path-tag">[{{ idx }}]</span>
+                    <span class="nested-path-tag">{{ formatPath([...path, idx]) }}</span>
                     <span class="nested-kind-label">
                       {{ Array.isArray(item) ? '嵌套数组' : '嵌套对象' }}
                     </span>
+                    <button
+                      type="button"
+                      class="nested-close-btn"
+                      @click="toggleExpandKey(String(idx))"
+                    >
+                      收起
+                    </button>
                   </div>
                   <RecursiveTable
                     :model-value="item"
@@ -1267,24 +1291,59 @@ function onNumberInput(raw: string, fallback: number): number {
 }
 
 .rt-table-scroll {
-  overflow-x: auto;
+  overflow: auto;
+  max-height: calc(100vh - 245px);
+}
+
+.rt-wrapper.rt-nested .rt-table-scroll {
+  max-height: 420px;
 }
 
 .rt-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 13px;
 }
 
-.rt-table th {
+.rt-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   text-align: left;
   padding: 9px 12px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-muted);
   background: var(--surface-subtle);
-  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 -1px 0 var(--border), 0 1px 3px rgba(15, 23, 42, 0.04);
   white-space: nowrap;
+}
+
+.rt-table thead th:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 6;
+}
+
+.rt-table tbody tr.rt-row td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: inset -1px 0 0 var(--border-light);
+}
+
+.rt-table tbody tr.rt-row:hover td:first-child {
+  background: var(--row-hover);
+}
+
+.rt-table tbody tr.rt-row.status-modified td:first-child {
+  background: #f5f8ff;
+}
+
+.rt-table tbody tr.rt-row.status-added td:first-child {
+  background: #f2fcf5;
 }
 
 .th-raw-key {
@@ -1582,10 +1641,18 @@ function onNumberInput(raw: string, fallback: number): number {
 }
 
 .nested-header {
+  position: sticky;
+  top: 34px;
+  z-index: 3;
   display: flex;
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(248, 250, 252, 0.96);
+  backdrop-filter: blur(4px);
+  border: 1px solid var(--border-light);
 }
 
 .nested-path-tag {

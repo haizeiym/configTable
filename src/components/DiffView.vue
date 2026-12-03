@@ -381,23 +381,28 @@ function kindLabel(kind: DiffChange['kind']): string {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
-  overflow-x: auto;
+  overflow: auto;
+  max-height: calc(100vh - 245px);
 }
 
 .diff-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 13px;
 }
 
-.diff-table th {
+.diff-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
   text-align: left;
   padding: 10px 12px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-muted);
   background: var(--surface-subtle);
-  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 -1px 0 var(--border), 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 .diff-table td {
