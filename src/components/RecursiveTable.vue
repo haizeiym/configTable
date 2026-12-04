@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
 import {
   ChevronRight,
   ChevronDown,
@@ -360,15 +360,179 @@ watch(
       })
     }
     if (shouldExpand) {
-      schedulePanelLayoutUpdate()
+      triggerLayoutSync()
+    } else {
+      notifyParentLayoutChange?.()
     }
   },
 )
+
+const PARENT_LAYOUT_KEY = 'rt-parent-layout-notify'
+const notifyParentLayoutChange = inject<(() => void) | null>(PARENT_LAYOUT_KEY, null)
 
 const wrapperRef = ref<HTMLElement | null>(null)
 const tableScrollRef = ref<HTMLElement | null>(null)
 let scrollResizeObserver: ResizeObserver | null = null
 let layoutRafId: number | null = null
+let textMeasureCanvas: HTMLCanvasElement | null = null
+
+function getElementFont(el: HTMLElement): string {
+  const cs = window.getComputedStyle(el)
+  if (cs.font && cs.font.trim()) return cs.font
+  return `${cs.fontWeight || '400'} ${cs.fontSize || '12.5px'} ${cs.fontFamily || 'monospace'}`
+}
+
+function measureTextWidth(text: string, font: string): number {
+  if (!text) return 0
+  if (!textMeasureCanvas && typeof document !== 'undefined') {
+    textMeasureCanvas = document.createElement('canvas')
+  }
+  const ctx = textMeasureCanvas?.getContext('2d')
+  if (!ctx) return text.length * 8
+  ctx.font = font
+  return ctx.measureText(text).width
+}
+
+function parsePxWidth(val: string | undefined): number {
+  if (!val) return 0
+  const n = parseFloat(val)
+  return Number.isFinite(n) ? n : 0
+}
+
+function measureValueCellWidth(cell: HTMLElement): number {
+  const input = cell.querySelector<HTMLInputElement>(':scope > input.cell-input')
+  if (input) {
+    const text = input.value || ''
+    if (!text) return 64
+    const extra = input.type === 'number' ? 56 : 42
+    return measureTextWidth(text, getElementFont(input)) + extra
+  }
+  const trigger = cell.querySelector<HTMLElement>(':scope > button.collapse-trigger')
+  if (trigger) {
+    const badge = trigger.querySelector<HTMLElement>('.summary-badge')
+    const preview = trigger.querySelector<HTMLElement>('.summary-preview')
+    const isCompact = trigger.classList.contains('compact')
+    const badgeW = badge ? measureTextWidth(badge.textContent || '', getElementFont(badge)) : 0
+    const previewW = preview
+      ? Math.min(420, measureTextWidth(preview.textContent || '', getElementFont(preview)))
+      : 0
+    const triggerChrome = isCompact ? 42 : preview ? 74 : 56
+    return badgeW + previewW + triggerChrome + 26
+  }
+  if (cell.querySelector(':scope > label.bool-toggle')) {
+    return 96
+  }
+  return 0
+}
+
+function measureTableRequiredWidth(childTable: HTMLElement): number {
+  const isChild2D = childTable.classList.contains('rt-table-2d')
+  const headerCells = Array.from(
+    childTable.querySelectorAll<HTMLElement>(':scope > thead > tr > th'),
+  )
+  const bodyRows = Array.from(
+    childTable.querySelectorAll<HTMLElement>(':scope > tbody > tr.rt-row'),
+  )
+
+  if (isChild2D) {
+    let totalWidth = 0
+    headerCells.forEach((th, colIdx) => {
+      const explicitW = parsePxWidth(th.style.width)
+      if (explicitW > 0) {
+        totalWidth += explicitW
+        return
+      }
+      if (th.classList.contains('col-idx')) {
+        totalWidth += 60
+        return
+      }
+      if (th.classList.contains('col-act')) {
+        totalWidth += 64
+        return
+      }
+      const labelEl = th.querySelector<HTMLElement>('.th-col-label')
+      const headerTextW = labelEl
+        ? measureTextWidth(labelEl.textContent || '', getElementFont(labelEl)) + 56
+        : 140
+      let maxCellW = 0
+      for (const row of bodyRows) {
+        const cell = row.children[colIdx] as HTMLElement | undefined
+        if (cell) {
+          const w = measureValueCellWidth(cell)
+          if (w > maxCellW) maxCellW = w
+        }
+      }
+      totalWidth += Math.max(140, headerTextW, maxCellW)
+    })
+    return Math.ceil(totalWidth)
+  }
+
+  let otherColsWidth = 0
+  let explicitValWidth = 0
+  for (const th of headerCells) {
+    const explicitW = parsePxWidth(th.style.width)
+    if (th.classList.contains('col-val')) {
+      explicitValWidth = explicitW
+      continue
+    }
+    if (explicitW > 0) {
+      otherColsWidth += explicitW
+    } else if (th.classList.contains('col-key')) {
+      otherColsWidth += 180
+    } else if (th.classList.contains('col-idx')) {
+      otherColsWidth += 60
+    } else if (th.classList.contains('col-type')) {
+      otherColsWidth += 104
+    } else if (th.classList.contains('col-act')) {
+      otherColsWidth += 64
+    }
+  }
+
+  let maxValWidth = 0
+  const valCells = childTable.querySelectorAll<HTMLElement>(
+    ':scope > tbody > tr.rt-row > td.col-val',
+  )
+  for (const valCell of Array.from(valCells)) {
+    const w = measureValueCellWidth(valCell)
+    if (w > maxValWidth) maxValWidth = w
+  }
+
+  const valColWidth = explicitValWidth > 0 ? explicitValWidth : Math.max(180, maxValWidth)
+  return Math.ceil(otherColsWidth + valColWidth)
+}
+
+function measurePanelRequiredWidth(panel: HTMLElement, panelDepth: number): number {
+  const childTable = panel.querySelector<HTMLElement>(
+    ':scope > .nested-body > .rt-wrapper > .rt-table-scroll > .rt-table',
+  )
+  const isChild2D = !!childTable?.classList.contains('rt-table-2d')
+  const defaultWidth = isChild2D
+    ? panelDepth === 0
+      ? 480
+      : 400
+    : panelDepth === 0
+      ? 420
+      : 360
+
+  if (!childTable) return defaultWidth
+
+  // Panel chrome: .nested-panel borders (4px) + .nested-body padding (16px) + .rt-wrapper border (2px) + buffer (4px)
+  const panelChrome = 26
+  const ownTableWidth = measureTableRequiredWidth(childTable) + panelChrome
+
+  // Sub-panel inset: panelChrome (26px) + .rt-expanded-cell horizontal padding (20px)
+  const subPanelInset = 46
+  let maxSubPanelWidth = 0
+  const subPanels = childTable.querySelectorAll<HTMLElement>(
+    ':scope > tbody > tr.rt-expanded-row > td.rt-expanded-cell > .nested-panel',
+  )
+  for (const subPanel of Array.from(subPanels)) {
+    const subReq = measurePanelRequiredWidth(subPanel, panelDepth + 1) + subPanelInset
+    if (subReq > maxSubPanelWidth) maxSubPanelWidth = subReq
+  }
+
+  return Math.max(defaultWidth, ownTableWidth, Math.ceil(maxSubPanelWidth))
+}
 
 function updateNestedPanelLayouts() {
   const root = wrapperRef.value
@@ -414,18 +578,9 @@ function updateNestedPanelLayouts() {
     const boundRight = isTriggerInView ? visRight : cellContentWidth
     const maxAllowedWidth = Math.max(260, Math.min(visWidth, boundRight - boundLeft))
 
-    const isChild2D = !!panel.querySelector(
-      ':scope > .nested-body > .rt-wrapper > .rt-table-scroll > .rt-table-2d',
-    )
-    const preferredWidth = isChild2D
-      ? props.depth === 0
-        ? 880
-        : 720
-      : props.depth === 0
-        ? 720
-        : 600
+    const requiredWidth = measurePanelRequiredWidth(panel, props.depth)
     const panelWidth = Math.round(
-      Math.max(Math.min(260, maxAllowedWidth), Math.min(maxAllowedWidth, preferredWidth)),
+      Math.max(Math.min(260, maxAllowedWidth), Math.min(maxAllowedWidth, requiredWidth)),
     )
 
     const idealLeft = anchorCenter - panelWidth / 2
@@ -456,6 +611,13 @@ function schedulePanelLayoutUpdate() {
   })
 }
 
+function triggerLayoutSync() {
+  schedulePanelLayoutUpdate()
+  notifyParentLayoutChange?.()
+}
+
+provide(PARENT_LAYOUT_KEY, triggerLayoutSync)
+
 function getNestedPanelStyle(expandId: string): Record<string, string> | undefined {
   const layout = panelLayouts[expandId]
   if (!layout) return undefined
@@ -484,6 +646,7 @@ watch(
 watch(
   [
     showTypeCol,
+    () => props.modelValue,
     () => visibleFields.value.join('|'),
     () =>
       Object.entries(columnWidths)
@@ -491,13 +654,14 @@ watch(
         .join('|'),
   ],
   () => {
-    schedulePanelLayoutUpdate()
+    triggerLayoutSync()
   },
 )
 
 function scrollExpandedIntoView(expandId: string) {
   nextTick(() => {
     updateNestedPanelLayouts()
+    notifyParentLayoutChange?.()
     const root = wrapperRef.value
     if (!root) return
     const panels = root.querySelectorAll<HTMLElement>(
@@ -517,6 +681,8 @@ function toggleExpandKey(key: string) {
   expandedKeys[key] = next
   if (next) {
     scrollExpandedIntoView(`key:${key}`)
+  } else {
+    triggerLayoutSync()
   }
 }
 
@@ -526,6 +692,8 @@ function toggleExpandCell(rowIdx: number, col: string) {
   expandedCells[id] = next
   if (next) {
     scrollExpandedIntoView(`cell:${id}`)
+  } else {
+    triggerLayoutSync()
   }
 }
 
@@ -644,6 +812,18 @@ function createDefaultValue(type: ValueType, rawVal = ''): unknown {
   }
 }
 
+function createDefaultFromSample(sample: unknown): unknown {
+  const t = getValueType(sample)
+  if (t === 'object' && isPlainObject(sample)) {
+    const tpl: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(sample)) {
+      tpl[k] = createDefaultValue(getValueType(v))
+    }
+    return tpl
+  }
+  return createDefaultValue(t)
+}
+
 // --- Plain Object Add Field ---
 const addingField = ref(false)
 const newFieldName = ref('')
@@ -653,7 +833,17 @@ const newFieldInitial = ref('')
 function openAddField() {
   addingField.value = true
   newFieldName.value = ''
-  newFieldType.value = 'string'
+  if (isPlainObject(props.modelValue)) {
+    const keys = orderedFields.value
+    if (keys.length > 0) {
+      const lastKey = keys[keys.length - 1]
+      newFieldType.value = getValueType(props.modelValue[lastKey])
+    } else {
+      newFieldType.value = 'string'
+    }
+  } else {
+    newFieldType.value = 'string'
+  }
   newFieldInitial.value = ''
 }
 
@@ -711,11 +901,18 @@ function addObjectArrayRow() {
   if (!isObjectArray(props.modelValue)) return
   const next = deepClone(props.modelValue)
   const template: Record<string, unknown> = {}
-  const firstRow = props.modelValue[0]
+  const lastRow = props.modelValue[props.modelValue.length - 1]
   for (const col of allRawFields.value) {
-    const sample = firstRow?.[col]
-    const t = getValueType(sample)
-    template[col] = createDefaultValue(t)
+    let sample: unknown = lastRow?.[col]
+    if (sample === undefined) {
+      for (let i = props.modelValue.length - 2; i >= 0; i--) {
+        if (props.modelValue[i]?.[col] !== undefined) {
+          sample = props.modelValue[i][col]
+          break
+        }
+      }
+    }
+    template[col] = createDefaultFromSample(sample)
   }
   next.push(template)
   emit('update:modelValue', next)
@@ -816,7 +1013,15 @@ function updateArrayItemType(idx: number, targetType: ValueType) {
 function addArrayItem() {
   if (!Array.isArray(props.modelValue)) return
   const next = deepClone(props.modelValue)
-  next.push('')
+  const newVal =
+    props.modelValue.length > 0
+      ? createDefaultFromSample(props.modelValue[props.modelValue.length - 1])
+      : ''
+  next.push(newVal)
+  if (isContainer(newVal)) {
+    expandedKeys[String(next.length - 1)] = true
+    schedulePanelLayoutUpdate()
+  }
   emit('update:modelValue', next)
 }
 
@@ -2118,6 +2323,11 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   min-width: 170px;
 }
 
+.rt-wrapper.rt-nested .col-key {
+  width: 180px;
+  min-width: 140px;
+}
+
 .col-type {
   width: 104px;
 }
@@ -2129,6 +2339,10 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 
 .col-val {
   min-width: 260px;
+}
+
+.rt-wrapper.rt-nested .col-val {
+  min-width: 180px;
 }
 
 .col-dynamic {
@@ -2367,7 +2581,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 340px;
+  max-width: 420px;
 }
 
 .rt-expanded-row {
