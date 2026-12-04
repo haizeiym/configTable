@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch, type Ref } from 'vue'
 import {
   ChevronRight,
   ChevronDown,
@@ -53,6 +53,28 @@ const emit = defineEmits<{
 const VALUE_TYPES: ValueType[] = ['string', 'number', 'boolean', 'null', 'object', 'array']
 const instanceId = `rt-${Math.random().toString(36).slice(2, 10)}`
 
+const KEY_INPUT_FONT =
+  "600 12.5px 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
+const CELL_INPUT_FONT =
+  "400 12.5px 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
+const BADGE_FONT =
+  "600 11.5px 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
+const HEADER_FONT =
+  "600 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif"
+
+let textMeasureCanvas: HTMLCanvasElement | null = null
+
+function measureTextWidth(text: string, font: string): number {
+  if (!text) return 0
+  if (!textMeasureCanvas && typeof document !== 'undefined') {
+    textMeasureCanvas = document.createElement('canvas')
+  }
+  const ctx = textMeasureCanvas?.getContext('2d')
+  if (!ctx) return text.length * 8
+  ctx.font = font
+  return ctx.measureText(text).width
+}
+
 interface PanelLayout {
   left: number
   width: number
@@ -73,24 +95,91 @@ const mode = computed<'object' | 'object-array' | 'array'>(() => {
 // --- Customizable Field Display State ---
 const showFieldConfig = ref(false)
 const fieldSearch = ref('')
-const showTypeCol = ref(true)
 const hiddenFields = reactive<Record<string, boolean>>({})
-const fieldAliases = reactive<Record<string, string>>({})
 const customOrder = ref<string[]>([])
 const columnWidths = reactive<Record<string, number>>({})
 const initialColWidths = reactive<Record<string, number>>({})
 const resizingCol = ref<string | null>(null)
 let activeResizeCleanup: (() => void) | null = null
 
+// Global manual toggle for type column (shared across root and all nested tables)
+const GLOBAL_TYPE_COL_KEY = 'rt-global-show-type-col'
+const injectedGlobalShowTypeCol = inject<Ref<boolean> | null>(GLOBAL_TYPE_COL_KEY, null)
+const globalShowTypeCol = injectedGlobalShowTypeCol ?? ref(false)
+if (!injectedGlobalShowTypeCol) {
+  provide(GLOBAL_TYPE_COL_KEY, globalShowTypeCol)
+}
+
+// Inline add-data states (when global toggle is off, type column only appears while adding data)
+const addingField = ref(false)
+const newFieldName = ref('')
+const newFieldType = ref<ValueType>('string')
+const newFieldInitial = ref('')
+
+const addingArrayItem = ref(false)
+const newArrayItemType = ref<ValueType>('string')
+const newArrayItemInitial = ref('')
+
+const showTypeCol = computed(() => {
+  if (mode.value === 'object') return globalShowTypeCol.value || addingField.value
+  if (mode.value === 'array') return globalShowTypeCol.value || addingArrayItem.value
+  return false
+})
+
 const hasCustomWidths = computed(() => Object.keys(columnWidths).length > 0)
 
+// Key rename drafts (declared early so autoColWidths reacts live while typing)
+const keyDrafts = reactive<Record<string, string>>({})
+const keyError = ref<string | null>(null)
+
+const autoColWidths = computed<Record<string, number>>(() => {
+  const widths: Record<string, number> = {}
+  if (mode.value === 'object') {
+    const headerW = measureTextWidth('键名 (Key)', HEADER_FONT) + 36
+    let maxKeyW = headerW
+    for (const key of visibleFields.value) {
+      const displayKey = keyDrafts[key] !== undefined ? keyDrafts[key] : key
+      const w = measureTextWidth(displayKey, KEY_INPUT_FONT) + 56
+      if (w > maxKeyW) maxKeyW = w
+    }
+    widths.__key = Math.round(Math.min(420, Math.max(112, maxKeyW)))
+    return widths
+  }
+
+  if (mode.value === 'object-array' && Array.isArray(props.modelValue)) {
+    const rows = props.modelValue as Record<string, unknown>[]
+    for (const col of visibleFields.value) {
+      const headerW = measureTextWidth(col, HEADER_FONT) + 54
+      let maxColW = headerW
+      for (const row of rows) {
+        const val = row[col]
+        let cellW = 72
+        if (isContainer(val)) {
+          const badge = getContainerSummary(val).badge
+          cellW = measureTextWidth(badge, BADGE_FONT) + 64
+        } else if (typeof val === 'boolean') {
+          cellW = 92
+        } else if (typeof val === 'number') {
+          cellW = measureTextWidth(String(val), CELL_INPUT_FONT) + 56
+        } else if (val !== null && val !== undefined) {
+          cellW = measureTextWidth(String(val), CELL_INPUT_FONT) + 42
+        }
+        if (cellW > maxColW) maxColW = cellW
+      }
+      widths[`col:${col}`] = Math.round(Math.min(360, Math.max(88, maxColW)))
+    }
+  }
+  return widths
+})
+
 function getDefaultColWidth(colKey: string): number {
-  if (colKey === '__key') return 240
+  if (autoColWidths.value[colKey] !== undefined) return autoColWidths.value[colKey]
+  if (colKey === '__key') return 180
   if (colKey === '__type') return 104
   if (colKey === '__idx') return 60
   if (colKey === '__val') return 260
   if (colKey === '__act') return 64
-  return 160
+  return 140
 }
 
 function getEffectiveColWidth(colKey: string): number {
@@ -106,7 +195,9 @@ const activeColumnKeys = computed<string[]>(() => {
   if (mode.value === 'object-array') {
     return ['__idx', ...visibleFields.value.map((col) => `col:${col}`), '__act']
   }
-  return ['__idx', '__type', '__val', '__act']
+  return showTypeCol.value
+    ? ['__idx', '__type', '__val', '__act']
+    : ['__idx', '__val', '__act']
 })
 
 const tableWidthStyle = computed<Record<string, string> | undefined>(() => {
@@ -120,13 +211,22 @@ const tableWidthStyle = computed<Record<string, string> | undefined>(() => {
 })
 
 function getColStyle(colKey: string): Record<string, string> | undefined {
-  if (!hasCustomWidths.value) return undefined
-  const w = getEffectiveColWidth(colKey)
-  return {
-    width: `${w}px`,
-    minWidth: `${w}px`,
-    maxWidth: `${w}px`,
+  if (hasCustomWidths.value) {
+    const w = getEffectiveColWidth(colKey)
+    return {
+      width: `${w}px`,
+      minWidth: `${w}px`,
+      maxWidth: `${w}px`,
+    }
   }
+  const autoW = autoColWidths.value[colKey]
+  if (autoW !== undefined) {
+    return {
+      width: `${autoW}px`,
+      minWidth: `${autoW}px`,
+    }
+  }
+  return undefined
 }
 
 function clearColumnWidths() {
@@ -256,9 +356,7 @@ const visibleFields = computed<string[]>(() =>
 const filteredConfigFields = computed<string[]>(() => {
   const q = fieldSearch.value.trim().toLowerCase()
   if (!q) return orderedFields.value
-  return orderedFields.value.filter(
-    (f) => f.toLowerCase().includes(q) || (fieldAliases[f] || '').toLowerCase().includes(q),
-  )
+  return orderedFields.value.filter((f) => f.toLowerCase().includes(q))
 })
 
 const hiddenCount = computed(
@@ -266,20 +364,13 @@ const hiddenCount = computed(
 )
 
 const hasCustomDisplay = computed(() => {
-  const hasAlias = Object.values(fieldAliases).some((v) => v.trim().length > 0)
   return (
     hiddenCount.value > 0 ||
-    hasAlias ||
     customOrder.value.length > 0 ||
-    !showTypeCol.value ||
+    globalShowTypeCol.value ||
     hasCustomWidths.value
   )
 })
-
-function getFieldLabel(field: string): string {
-  const alias = fieldAliases[field]?.trim()
-  return alias || field
-}
 
 function toggleFieldVisible(field: string) {
   if (hiddenFields[field]) {
@@ -314,12 +405,9 @@ function moveField(field: string, delta: -1 | 1) {
 
 function resetFieldDisplay() {
   showAllFields()
-  for (const key of Object.keys(fieldAliases)) {
-    delete fieldAliases[key]
-  }
   clearColumnWidths()
   customOrder.value = []
-  showTypeCol.value = true
+  globalShowTypeCol.value = false
   fieldSearch.value = ''
 }
 
@@ -374,23 +462,11 @@ const wrapperRef = ref<HTMLElement | null>(null)
 const tableScrollRef = ref<HTMLElement | null>(null)
 let scrollResizeObserver: ResizeObserver | null = null
 let layoutRafId: number | null = null
-let textMeasureCanvas: HTMLCanvasElement | null = null
 
 function getElementFont(el: HTMLElement): string {
   const cs = window.getComputedStyle(el)
   if (cs.font && cs.font.trim()) return cs.font
   return `${cs.fontWeight || '400'} ${cs.fontSize || '12.5px'} ${cs.fontFamily || 'monospace'}`
-}
-
-function measureTextWidth(text: string, font: string): number {
-  if (!text) return 0
-  if (!textMeasureCanvas && typeof document !== 'undefined') {
-    textMeasureCanvas = document.createElement('canvas')
-  }
-  const ctx = textMeasureCanvas?.getContext('2d')
-  if (!ctx) return text.length * 8
-  ctx.font = font
-  return ctx.measureText(text).width
 }
 
 function parsePxWidth(val: string | undefined): number {
@@ -649,6 +725,10 @@ watch(
     () => props.modelValue,
     () => visibleFields.value.join('|'),
     () =>
+      Object.entries(autoColWidths.value)
+        .map(([k, v]) => `${k}:${v}`)
+        .join('|'),
+    () =>
       Object.entries(columnWidths)
         .map(([k, v]) => `${k}:${v}`)
         .join('|'),
@@ -712,9 +792,6 @@ function cellStatus(rowIdx: number, col: string, val: unknown): 'unchanged' | 'm
 }
 
 // --- Plain Object Mutations ---
-const keyDrafts = reactive<Record<string, string>>({})
-const keyError = ref<string | null>(null)
-
 function getKeyDraft(key: string): string {
   return keyDrafts[key] !== undefined ? keyDrafts[key] : key
 }
@@ -752,10 +829,6 @@ function commitKeyRename(oldKey: string) {
     }
     schedulePanelLayoutUpdate()
   }
-  if (fieldAliases[oldKey]) {
-    fieldAliases[rawNewKey] = fieldAliases[oldKey]
-    delete fieldAliases[oldKey]
-  }
   if (customOrder.value.length > 0) {
     customOrder.value = customOrder.value.map((f) => (f === oldKey ? rawNewKey : f))
   }
@@ -788,7 +861,6 @@ function deleteObjectKey(key: string) {
   delete next[key]
   delete expandedKeys[key]
   delete hiddenFields[key]
-  delete fieldAliases[key]
   emit('update:modelValue', next)
 }
 
@@ -825,11 +897,6 @@ function createDefaultFromSample(sample: unknown): unknown {
 }
 
 // --- Plain Object Add Field ---
-const addingField = ref(false)
-const newFieldName = ref('')
-const newFieldType = ref<ValueType>('string')
-const newFieldInitial = ref('')
-
 function openAddField() {
   addingField.value = true
   newFieldName.value = ''
@@ -967,7 +1034,6 @@ function deleteObjectArrayColumn(col: string) {
     delete row[col]
   }
   delete hiddenFields[col]
-  delete fieldAliases[col]
   delete columnWidths[`col:${col}`]
   delete initialColWidths[`col:${col}`]
   for (const cellKey of Object.keys(expandedCells)) {
@@ -1010,18 +1076,37 @@ function updateArrayItemType(idx: number, targetType: ValueType) {
   }
 }
 
-function addArrayItem() {
+function openAddArrayItem() {
+  addingArrayItem.value = true
+  if (Array.isArray(props.modelValue) && props.modelValue.length > 0) {
+    newArrayItemType.value = getValueType(props.modelValue[props.modelValue.length - 1])
+  } else {
+    newArrayItemType.value = 'string'
+  }
+  newArrayItemInitial.value = ''
+}
+
+function cancelAddArrayItem() {
+  addingArrayItem.value = false
+  newArrayItemInitial.value = ''
+}
+
+function confirmAddArrayItem() {
   if (!Array.isArray(props.modelValue)) return
   const next = deepClone(props.modelValue)
+  const lastSample = props.modelValue.length > 0 ? props.modelValue[props.modelValue.length - 1] : undefined
   const newVal =
-    props.modelValue.length > 0
-      ? createDefaultFromSample(props.modelValue[props.modelValue.length - 1])
-      : ''
+    newArrayItemType.value === 'object' &&
+    lastSample !== undefined &&
+    isPlainObject(lastSample)
+      ? createDefaultFromSample(lastSample)
+      : createDefaultValue(newArrayItemType.value, newArrayItemInitial.value)
   next.push(newVal)
   if (isContainer(newVal)) {
     expandedKeys[String(next.length - 1)] = true
     schedulePanelLayoutUpdate()
   }
+  cancelAddArrayItem()
   emit('update:modelValue', next)
 }
 
@@ -1080,11 +1165,11 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
           v-model="fieldSearch"
           type="text"
           class="cfg-search"
-          placeholder="搜索字段名或别名..."
+          placeholder="搜索字段名..."
         />
         <div class="cfg-quick-acts">
-          <label v-if="mode === 'object'" class="cfg-type-check">
-            <input v-model="showTypeCol" type="checkbox" />
+          <label class="cfg-type-check" title="全局控制所有层级是否常驻显示类型列">
+            <input v-model="globalShowTypeCol" type="checkbox" />
             <span>显示类型列</span>
           </label>
           <button type="button" class="cfg-mini-btn" @click="showAllFields">
@@ -1112,13 +1197,6 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
             />
             <span class="cfg-field-raw" :title="field">{{ field }}</span>
           </label>
-          <input
-            class="cfg-alias-input"
-            type="text"
-            :value="fieldAliases[field] ?? ''"
-            placeholder="自定义显示名称（选填）"
-            @input="fieldAliases[field] = ($event.target as HTMLInputElement).value"
-          />
           <div class="cfg-order-btns">
             <button
               type="button"
@@ -1211,16 +1289,8 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       :title="rowStatus(key, val) === 'added' ? '新增字段' : '已修改'"
                     />
                     <div class="key-input-wrap">
-                      <span
-                        v-if="fieldAliases[key]?.trim()"
-                        class="alias-tag"
-                        :title="`原始键名: ${key}`"
-                      >
-                        {{ fieldAliases[key].trim() }}
-                      </span>
                       <input
                         class="cell-input key-input"
-                        :class="{ 'has-alias': !!fieldAliases[key]?.trim() }"
                         type="text"
                         :value="getKeyDraft(key)"
                         @input="onKeyInput(key, ($event.target as HTMLInputElement).value)"
@@ -1342,9 +1412,6 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       <span class="nested-depth-dot" />
                       <span class="nested-path-tag" :title="formatPath([...path, key])">
                         {{ formatPath([...path, key]) }}
-                        <template v-if="fieldAliases[key]?.trim()">
-                          ({{ fieldAliases[key].trim() }})
-                        </template>
                       </span>
                       <span class="nested-kind-label">
                         {{ isObjectArray(val) ? '对象数组表格' : Array.isArray(val) ? '数组' : '嵌套对象' }}
@@ -1441,11 +1508,10 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                 class="col-dynamic th-col-header"
                 :data-col-key="`col:${col}`"
                 :style="getColStyle(`col:${col}`)"
-                :title="fieldAliases[col]?.trim() ? `原始字段: ${col}` : col"
+                :title="col"
               >
                 <div class="th-col-inner">
-                  <span class="th-col-label">{{ getFieldLabel(col) }}</span>
-                  <span v-if="fieldAliases[col]?.trim()" class="th-raw-key">{{ col }}</span>
+                  <span class="th-col-label">{{ col }}</span>
                   <button
                     type="button"
                     class="th-del-col"
@@ -1602,9 +1668,6 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       <span class="nested-depth-dot" />
                       <span class="nested-path-tag" :title="formatPath([...path, rowIdx, expCol])">
                         {{ formatPath([...path, rowIdx, expCol]) }}
-                        <template v-if="fieldAliases[expCol]?.trim()">
-                          ({{ fieldAliases[expCol].trim() }})
-                        </template>
                       </span>
                       <span class="nested-kind-label">
                         {{
@@ -1689,7 +1752,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   @dblclick.stop="resetColWidth('__idx')"
                 />
               </th>
-              <th class="col-type" data-col-key="__type" :style="getColStyle('__type')">
+              <th v-if="showTypeCol" class="col-type" data-col-key="__type" :style="getColStyle('__type')">
                 <span>类型</span>
                 <span
                   class="col-resize-handle"
@@ -1714,7 +1777,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
           </thead>
           <tbody>
             <tr v-if="arrayItems.length === 0">
-              <td colspan="4" class="rt-empty">空数组，点击下方按钮添加元素</td>
+              <td :colspan="showTypeCol ? 4 : 3" class="rt-empty">空数组，点击下方按钮添加元素</td>
             </tr>
             <template v-for="(item, idx) in arrayItems" :key="idx">
               <tr class="rt-row" :class="`status-${rowStatus(idx, item)}`">
@@ -1728,7 +1791,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                     <span class="idx-badge">{{ idx }}</span>
                   </div>
                 </td>
-                <td class="col-type" :style="getColStyle('__type')">
+                <td v-if="showTypeCol" class="col-type" :style="getColStyle('__type')">
                   <select
                     class="type-select"
                     :class="`type-${getValueType(item)}`"
@@ -1823,7 +1886,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                 </td>
               </tr>
               <tr v-if="isContainer(item) && expandedKeys[String(idx)]" class="rt-expanded-row">
-                <td colspan="4" class="rt-expanded-cell">
+                <td :colspan="showTypeCol ? 4 : 3" class="rt-expanded-cell">
                   <div
                     class="nested-panel"
                     :class="`depth-tone-${depth % 4}`"
@@ -1866,9 +1929,38 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
         </table>
       </div>
       <div class="rt-footer">
-        <button type="button" class="add-btn" @click="addArrayItem">
+        <button v-if="!addingArrayItem" type="button" class="add-btn" @click="openAddArrayItem">
           <Plus :size="14" /> 添加元素
         </button>
+        <div v-else class="inline-creator">
+          <select v-model="newArrayItemType" class="creator-select">
+            <option v-for="t in VALUE_TYPES" :key="t" :value="t">{{ t }}</option>
+          </select>
+          <select
+            v-if="newArrayItemType === 'boolean'"
+            v-model="newArrayItemInitial"
+            class="creator-select"
+          >
+            <option value="false">false</option>
+            <option value="true">true</option>
+          </select>
+          <input
+            v-else-if="newArrayItemType === 'string' || newArrayItemType === 'number'"
+            v-model="newArrayItemInitial"
+            :type="newArrayItemType === 'number' ? 'number' : 'text'"
+            class="creator-input val"
+            :placeholder="newArrayItemType === 'number' ? '初始数值 (默认 0)' : '初始值 (选填)'"
+            autofocus
+            @keydown.enter="confirmAddArrayItem"
+            @keydown.esc="cancelAddArrayItem"
+          />
+          <button type="button" class="creator-btn confirm" @click="confirmAddArrayItem">
+            <Check :size="13" /> 添加
+          </button>
+          <button type="button" class="creator-btn" @click="cancelAddArrayItem">
+            <X :size="13" /> 取消
+          </button>
+        </div>
       </div>
     </template>
   </div>
@@ -2047,17 +2139,20 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 }
 
 .cfg-field-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 6px;
   max-height: 210px;
   overflow-y: auto;
 }
 
 .cfg-field-item {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
+  width: fit-content;
+  max-width: 100%;
   padding: 5px 8px;
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -2073,8 +2168,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-width: 96px;
-  max-width: 130px;
+  min-width: 0;
   cursor: pointer;
 }
 
@@ -2093,26 +2187,10 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   white-space: nowrap;
 }
 
-.cfg-alias-input {
-  flex: 1;
-  min-width: 80px;
-  padding: 3px 7px;
-  border: 1px solid var(--border-light);
-  border-radius: 5px;
-  background: var(--surface-subtle);
-  font-size: 11.5px;
-  color: var(--text);
-}
-
-.cfg-alias-input:focus {
-  outline: none;
-  border-color: var(--primary);
-  background: var(--surface);
-}
-
 .cfg-order-btns {
   display: inline-flex;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .order-btn {
@@ -2241,14 +2319,6 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   background: #f2fcf5;
 }
 
-.th-raw-key {
-  margin-left: 4px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 400;
-  color: #94a3b8;
-}
-
 .th-col-inner {
   display: inline-flex;
   align-items: center;
@@ -2319,13 +2389,13 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 }
 
 .col-key {
-  width: 240px;
-  min-width: 170px;
+  width: 180px;
+  min-width: 112px;
 }
 
 .rt-wrapper.rt-nested .col-key {
-  width: 180px;
-  min-width: 140px;
+  width: 160px;
+  min-width: 112px;
 }
 
 .col-type {
@@ -2346,7 +2416,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 }
 
 .col-dynamic {
-  min-width: 140px;
+  min-width: 88px;
 }
 
 .col-act {
@@ -2365,21 +2435,6 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   flex-direction: column;
   flex: 1;
   min-width: 0;
-}
-
-.alias-tag {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--primary-dark);
-  padding: 0 8px;
-}
-
-.key-input.has-alias {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--text-muted);
-  padding-top: 1px;
-  padding-bottom: 2px;
 }
 
 .change-dot {
