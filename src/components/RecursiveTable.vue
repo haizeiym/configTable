@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   ChevronRight,
   ChevronDown,
+  ChevronUp,
   Plus,
   Trash2,
   Columns3,
@@ -50,10 +51,18 @@ const emit = defineEmits<{
 }>()
 
 const VALUE_TYPES: ValueType[] = ['string', 'number', 'boolean', 'null', 'object', 'array']
+const instanceId = `rt-${Math.random().toString(36).slice(2, 10)}`
+
+interface PanelLayout {
+  left: number
+  width: number
+  arrowX: number
+}
 
 // Track expanded keys (for plain objects & primitive arrays) and expanded cells (for object arrays)
 const expandedKeys = reactive<Record<string, boolean>>({})
 const expandedCells = reactive<Record<string, boolean>>({})
+const panelLayouts = reactive<Record<string, PanelLayout>>({})
 
 const mode = computed<'object' | 'object-array' | 'array'>(() => {
   if (isPlainObject(props.modelValue)) return 'object'
@@ -209,6 +218,8 @@ function resetColWidth(colKey: string) {
 
 onBeforeUnmount(() => {
   activeResizeCleanup?.()
+  scrollResizeObserver?.disconnect()
+  if (layoutRafId !== null) cancelAnimationFrame(layoutRafId)
 })
 
 const allRawFields = computed<string[]>(() => {
@@ -348,16 +359,174 @@ watch(
         if (isContainer(v)) expandedKeys[String(idx)] = shouldExpand
       })
     }
+    if (shouldExpand) {
+      schedulePanelLayoutUpdate()
+    }
   },
 )
 
+const wrapperRef = ref<HTMLElement | null>(null)
+const tableScrollRef = ref<HTMLElement | null>(null)
+let scrollResizeObserver: ResizeObserver | null = null
+let layoutRafId: number | null = null
+
+function updateNestedPanelLayouts() {
+  const root = wrapperRef.value
+  const scrollEl = tableScrollRef.value
+  if (!root || !scrollEl) return
+
+  const panels = root.querySelectorAll<HTMLElement>(
+    `.nested-panel[data-rt-owner="${instanceId}"]`,
+  )
+  if (panels.length === 0) return
+
+  const scrollRect = scrollEl.getBoundingClientRect()
+  const edgePad = props.depth > 0 ? 10 : 12
+
+  for (const panel of Array.from(panels)) {
+    const expandId = panel.dataset.expandId
+    if (!expandId) continue
+
+    const cell = panel.closest<HTMLElement>('.rt-expanded-cell')
+    const trigger = root.querySelector<HTMLElement>(
+      `.collapse-trigger[data-rt-owner="${instanceId}"][data-trigger-id="${CSS.escape(expandId)}"]`,
+    )
+    if (!cell || !trigger) continue
+
+    const cellStyle = window.getComputedStyle(cell)
+    const padLeft = parseFloat(cellStyle.paddingLeft) || 0
+    const padRight = parseFloat(cellStyle.paddingRight) || 0
+    const cellRect = cell.getBoundingClientRect()
+    const triggerRect = trigger.getBoundingClientRect()
+
+    const contentOriginX = cellRect.left + padLeft
+    const cellContentWidth = Math.max(260, cellRect.width - padLeft - padRight)
+
+    const visLeft = Math.max(0, scrollRect.left - contentOriginX + edgePad)
+    const visRight = Math.min(cellContentWidth, scrollRect.right - contentOriginX - edgePad)
+    const visWidth = Math.max(260, visRight - visLeft)
+
+    const anchorLeft = Math.max(0, triggerRect.left - contentOriginX)
+    const anchorCenter = anchorLeft + triggerRect.width / 2
+
+    const isTriggerInView = anchorCenter >= visLeft - 24 && anchorCenter <= visRight + 24
+    const boundLeft = isTriggerInView ? visLeft : 0
+    const boundRight = isTriggerInView ? visRight : cellContentWidth
+    const maxAllowedWidth = Math.max(260, Math.min(visWidth, boundRight - boundLeft))
+
+    const isChild2D = !!panel.querySelector(
+      ':scope > .nested-body > .rt-wrapper > .rt-table-scroll > .rt-table-2d',
+    )
+    const preferredWidth = isChild2D
+      ? props.depth === 0
+        ? 880
+        : 720
+      : props.depth === 0
+        ? 720
+        : 600
+    const panelWidth = Math.round(
+      Math.max(Math.min(260, maxAllowedWidth), Math.min(maxAllowedWidth, preferredWidth)),
+    )
+
+    const idealLeft = anchorCenter - panelWidth / 2
+    const maxLeft = Math.max(boundLeft, boundRight - panelWidth)
+    const panelLeft = Math.round(Math.min(Math.max(idealLeft, boundLeft), maxLeft))
+    const rawArrowX = anchorCenter - panelLeft
+    const arrowX = Math.round(Math.min(Math.max(rawArrowX, 18), panelWidth - 18))
+
+    const prev = panelLayouts[expandId]
+    if (
+      !prev ||
+      prev.left !== panelLeft ||
+      prev.width !== panelWidth ||
+      prev.arrowX !== arrowX
+    ) {
+      panelLayouts[expandId] = { left: panelLeft, width: panelWidth, arrowX }
+    }
+  }
+}
+
+function schedulePanelLayoutUpdate() {
+  nextTick(() => {
+    if (layoutRafId !== null) cancelAnimationFrame(layoutRafId)
+    layoutRafId = requestAnimationFrame(() => {
+      layoutRafId = null
+      updateNestedPanelLayouts()
+    })
+  })
+}
+
+function getNestedPanelStyle(expandId: string): Record<string, string> | undefined {
+  const layout = panelLayouts[expandId]
+  if (!layout) return undefined
+  return {
+    marginLeft: `${layout.left}px`,
+    width: `${layout.width}px`,
+    '--anchor-arrow-x': `${layout.arrowX}px`,
+  }
+}
+
+watch(
+  tableScrollRef,
+  (el) => {
+    scrollResizeObserver?.disconnect()
+    scrollResizeObserver = null
+    if (el && typeof ResizeObserver !== 'undefined') {
+      scrollResizeObserver = new ResizeObserver(() => {
+        schedulePanelLayoutUpdate()
+      })
+      scrollResizeObserver.observe(el)
+    }
+  },
+  { flush: 'post' },
+)
+
+watch(
+  [
+    showTypeCol,
+    () => visibleFields.value.join('|'),
+    () =>
+      Object.entries(columnWidths)
+        .map(([k, v]) => `${k}:${v}`)
+        .join('|'),
+  ],
+  () => {
+    schedulePanelLayoutUpdate()
+  },
+)
+
+function scrollExpandedIntoView(expandId: string) {
+  nextTick(() => {
+    updateNestedPanelLayouts()
+    const root = wrapperRef.value
+    if (!root) return
+    const panels = root.querySelectorAll<HTMLElement>(
+      `.nested-panel[data-rt-owner="${instanceId}"]`,
+    )
+    for (const panel of Array.from(panels)) {
+      if (panel.dataset.expandId === expandId) {
+        panel.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+        break
+      }
+    }
+  })
+}
+
 function toggleExpandKey(key: string) {
-  expandedKeys[key] = !expandedKeys[key]
+  const next = !expandedKeys[key]
+  expandedKeys[key] = next
+  if (next) {
+    scrollExpandedIntoView(`key:${key}`)
+  }
 }
 
 function toggleExpandCell(rowIdx: number, col: string) {
   const id = `${rowIdx}::${col}`
-  expandedCells[id] = !expandedCells[id]
+  const next = !expandedCells[id]
+  expandedCells[id] = next
+  if (next) {
+    scrollExpandedIntoView(`cell:${id}`)
+  }
 }
 
 function getExpandedColsForRow(rowIdx: number, row: Record<string, unknown>): string[] {
@@ -409,6 +578,11 @@ function commitKeyRename(oldKey: string) {
   if (expandedKeys[oldKey]) {
     expandedKeys[rawNewKey] = true
     delete expandedKeys[oldKey]
+    if (panelLayouts[`key:${oldKey}`]) {
+      panelLayouts[`key:${rawNewKey}`] = panelLayouts[`key:${oldKey}`]
+      delete panelLayouts[`key:${oldKey}`]
+    }
+    schedulePanelLayoutUpdate()
   }
   if (fieldAliases[oldKey]) {
     fieldAliases[rawNewKey] = fieldAliases[oldKey]
@@ -433,8 +607,10 @@ function updateObjectType(key: string, targetType: ValueType) {
   updateObjectValue(key, converted)
   if (isContainer(converted)) {
     expandedKeys[key] = true
+    schedulePanelLayoutUpdate()
   } else {
     delete expandedKeys[key]
+    delete panelLayouts[`key:${key}`]
   }
 }
 
@@ -510,6 +686,7 @@ function confirmAddObjectKey() {
   next[key] = val
   if (isContainer(val)) {
     expandedKeys[key] = true
+    schedulePanelLayoutUpdate()
   }
   cancelAddField()
   emit('update:modelValue', next)
@@ -629,8 +806,10 @@ function updateArrayItemType(idx: number, targetType: ValueType) {
   updateArrayItem(idx, converted)
   if (isContainer(converted)) {
     expandedKeys[String(idx)] = true
+    schedulePanelLayoutUpdate()
   } else {
     delete expandedKeys[String(idx)]
+    delete panelLayouts[`key:${idx}`]
   }
 }
 
@@ -654,7 +833,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 </script>
 
 <template>
-  <div class="rt-wrapper" :class="{ 'rt-nested': depth > 0 }">
+  <div ref="wrapperRef" class="rt-wrapper" :class="{ 'rt-nested': depth > 0 }">
     <div v-if="keyError" class="rt-inline-error">{{ keyError }}</div>
 
     <!-- Field Customization Bar (for Object & Object-Array tables) -->
@@ -769,7 +948,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 
     <!-- MODE 1: PLAIN OBJECT (Key-Value Table) -->
     <template v-if="mode === 'object'">
-      <div class="rt-table-scroll">
+      <div ref="tableScrollRef" class="rt-table-scroll">
         <table class="rt-table" :style="tableWidthStyle">
           <thead>
             <tr>
@@ -865,6 +1044,8 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       type="button"
                       class="collapse-trigger"
                       :class="{ expanded: !!expandedKeys[key] }"
+                      :data-rt-owner="instanceId"
+                      :data-trigger-id="`key:${key}`"
                       @click="toggleExpandKey(key)"
                     >
                       <ChevronDown v-if="expandedKeys[key]" :size="15" class="chevron" />
@@ -945,32 +1126,44 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
               <!-- Expanded Nested Sub-Table -->
               <tr v-if="isContainer(val) && expandedKeys[key]" class="rt-expanded-row">
                 <td :colspan="showTypeCol ? 4 : 3" class="rt-expanded-cell">
-                  <div class="nested-header">
-                    <span class="nested-path-tag" :title="formatPath([...path, key])">
-                      {{ formatPath([...path, key]) }}
-                      <template v-if="fieldAliases[key]?.trim()">
-                        ({{ fieldAliases[key].trim() }})
-                      </template>
-                    </span>
-                    <span class="nested-kind-label">
-                      {{ isObjectArray(val) ? '对象数组表格' : Array.isArray(val) ? '数组' : '嵌套对象' }}
-                    </span>
-                    <button
-                      type="button"
-                      class="nested-close-btn"
-                      @click="toggleExpandKey(key)"
-                    >
-                      收起
-                    </button>
+                  <div
+                    class="nested-panel"
+                    :class="`depth-tone-${depth % 4}`"
+                    :data-rt-owner="instanceId"
+                    :data-expand-id="`key:${key}`"
+                    :style="getNestedPanelStyle(`key:${key}`)"
+                  >
+                    <div class="nested-header">
+                      <span class="nested-depth-dot" />
+                      <span class="nested-path-tag" :title="formatPath([...path, key])">
+                        {{ formatPath([...path, key]) }}
+                        <template v-if="fieldAliases[key]?.trim()">
+                          ({{ fieldAliases[key].trim() }})
+                        </template>
+                      </span>
+                      <span class="nested-kind-label">
+                        {{ isObjectArray(val) ? '对象数组表格' : Array.isArray(val) ? '数组' : '嵌套对象' }}
+                      </span>
+                      <span class="nested-count-pill">{{ getContainerSummary(val).badge }}</span>
+                      <button
+                        type="button"
+                        class="nested-close-btn"
+                        @click="toggleExpandKey(key)"
+                      >
+                        <ChevronUp :size="12" /> 收起
+                      </button>
+                    </div>
+                    <div class="nested-body">
+                      <RecursiveTable
+                        :model-value="val"
+                        :original-root="originalRoot"
+                        :path="[...path, key]"
+                        :depth="depth + 1"
+                        :expand-signal="expandSignal"
+                        @update:model-value="(next) => updateObjectValue(key, next)"
+                      />
+                    </div>
                   </div>
-                  <RecursiveTable
-                    :model-value="val"
-                    :original-root="originalRoot"
-                    :path="[...path, key]"
-                    :depth="depth + 1"
-                    :expand-signal="expandSignal"
-                    @update:model-value="(next) => updateObjectValue(key, next)"
-                  />
                 </td>
               </tr>
             </template>
@@ -1023,7 +1216,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 
     <!-- MODE 2: OBJECT ARRAY (2D Columnar Table) -->
     <template v-else-if="mode === 'object-array'">
-      <div class="rt-table-scroll">
+      <div ref="tableScrollRef" class="rt-table-scroll">
         <table class="rt-table rt-table-2d" :style="tableWidthStyle">
           <thead>
             <tr>
@@ -1106,6 +1299,8 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       type="button"
                       class="collapse-trigger compact"
                       :class="{ expanded: !!expandedCells[`${rowIdx}::${col}`] }"
+                      :data-rt-owner="instanceId"
+                      :data-trigger-id="`cell:${rowIdx}::${col}`"
                       @click="toggleExpandCell(rowIdx, col)"
                     >
                       <ChevronDown
@@ -1191,38 +1386,52 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                 class="rt-expanded-row"
               >
                 <td :colspan="objectArrayColumns.length + 2" class="rt-expanded-cell">
-                  <div class="nested-header">
-                    <span class="nested-path-tag" :title="formatPath([...path, rowIdx, expCol])">
-                      {{ formatPath([...path, rowIdx, expCol]) }}
-                      <template v-if="fieldAliases[expCol]?.trim()">
-                        ({{ fieldAliases[expCol].trim() }})
-                      </template>
-                    </span>
-                    <span class="nested-kind-label">
-                      {{
-                        isObjectArray(row[expCol])
-                          ? '对象数组表格'
-                          : Array.isArray(row[expCol])
-                            ? '数组'
-                            : '嵌套对象'
-                      }}
-                    </span>
-                    <button
-                      type="button"
-                      class="nested-close-btn"
-                      @click="toggleExpandCell(rowIdx, expCol)"
-                    >
-                      收起
-                    </button>
+                  <div
+                    class="nested-panel"
+                    :class="`depth-tone-${depth % 4}`"
+                    :data-rt-owner="instanceId"
+                    :data-expand-id="`cell:${rowIdx}::${expCol}`"
+                    :style="getNestedPanelStyle(`cell:${rowIdx}::${expCol}`)"
+                  >
+                    <div class="nested-header">
+                      <span class="nested-depth-dot" />
+                      <span class="nested-path-tag" :title="formatPath([...path, rowIdx, expCol])">
+                        {{ formatPath([...path, rowIdx, expCol]) }}
+                        <template v-if="fieldAliases[expCol]?.trim()">
+                          ({{ fieldAliases[expCol].trim() }})
+                        </template>
+                      </span>
+                      <span class="nested-kind-label">
+                        {{
+                          isObjectArray(row[expCol])
+                            ? '对象数组表格'
+                            : Array.isArray(row[expCol])
+                              ? '数组'
+                              : '嵌套对象'
+                        }}
+                      </span>
+                      <span class="nested-count-pill">
+                        {{ getContainerSummary(row[expCol] as Record<string, unknown> | unknown[]).badge }}
+                      </span>
+                      <button
+                        type="button"
+                        class="nested-close-btn"
+                        @click="toggleExpandCell(rowIdx, expCol)"
+                      >
+                        <ChevronUp :size="12" /> 收起
+                      </button>
+                    </div>
+                    <div class="nested-body">
+                      <RecursiveTable
+                        :model-value="row[expCol] as Record<string, unknown> | unknown[]"
+                        :original-root="originalRoot"
+                        :path="[...path, rowIdx, expCol]"
+                        :depth="depth + 1"
+                        :expand-signal="expandSignal"
+                        @update:model-value="(next) => updateCell(rowIdx, expCol, next)"
+                      />
+                    </div>
                   </div>
-                  <RecursiveTable
-                    :model-value="row[expCol] as Record<string, unknown> | unknown[]"
-                    :original-root="originalRoot"
-                    :path="[...path, rowIdx, expCol]"
-                    :depth="depth + 1"
-                    :expand-signal="expandSignal"
-                    @update:model-value="(next) => updateCell(rowIdx, expCol, next)"
-                  />
                 </td>
               </tr>
             </template>
@@ -1261,7 +1470,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 
     <!-- MODE 3: PRIMITIVE / MIXED ARRAY -->
     <template v-else>
-      <div class="rt-table-scroll">
+      <div ref="tableScrollRef" class="rt-table-scroll">
         <table class="rt-table" :style="tableWidthStyle">
           <thead>
             <tr>
@@ -1335,6 +1544,8 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       type="button"
                       class="collapse-trigger"
                       :class="{ expanded: !!expandedKeys[String(idx)] }"
+                      :data-rt-owner="instanceId"
+                      :data-trigger-id="`key:${idx}`"
                       @click="toggleExpandKey(String(idx))"
                     >
                       <ChevronDown v-if="expandedKeys[String(idx)]" :size="15" class="chevron" />
@@ -1408,27 +1619,41 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
               </tr>
               <tr v-if="isContainer(item) && expandedKeys[String(idx)]" class="rt-expanded-row">
                 <td colspan="4" class="rt-expanded-cell">
-                  <div class="nested-header">
-                    <span class="nested-path-tag">{{ formatPath([...path, idx]) }}</span>
-                    <span class="nested-kind-label">
-                      {{ Array.isArray(item) ? '嵌套数组' : '嵌套对象' }}
-                    </span>
-                    <button
-                      type="button"
-                      class="nested-close-btn"
-                      @click="toggleExpandKey(String(idx))"
-                    >
-                      收起
-                    </button>
+                  <div
+                    class="nested-panel"
+                    :class="`depth-tone-${depth % 4}`"
+                    :data-rt-owner="instanceId"
+                    :data-expand-id="`key:${idx}`"
+                    :style="getNestedPanelStyle(`key:${idx}`)"
+                  >
+                    <div class="nested-header">
+                      <span class="nested-depth-dot" />
+                      <span class="nested-path-tag" :title="formatPath([...path, idx])">
+                        {{ formatPath([...path, idx]) }}
+                      </span>
+                      <span class="nested-kind-label">
+                        {{ Array.isArray(item) ? '嵌套数组' : '嵌套对象' }}
+                      </span>
+                      <span class="nested-count-pill">{{ getContainerSummary(item).badge }}</span>
+                      <button
+                        type="button"
+                        class="nested-close-btn"
+                        @click="toggleExpandKey(String(idx))"
+                      >
+                        <ChevronUp :size="12" /> 收起
+                      </button>
+                    </div>
+                    <div class="nested-body">
+                      <RecursiveTable
+                        :model-value="item"
+                        :original-root="originalRoot"
+                        :path="[...path, idx]"
+                        :depth="depth + 1"
+                        :expand-signal="expandSignal"
+                        @update:model-value="(next) => updateArrayItem(idx, next)"
+                      />
+                    </div>
                   </div>
-                  <RecursiveTable
-                    :model-value="item"
-                    :original-root="originalRoot"
-                    :path="[...path, idx]"
-                    :depth="depth + 1"
-                    :expand-signal="expandSignal"
-                    @update:model-value="(next) => updateArrayItem(idx, next)"
-                  />
                 </td>
               </tr>
             </template>
@@ -1717,6 +1942,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 .rt-table-scroll {
   overflow: auto;
   max-height: calc(100vh - 245px);
+  container-type: inline-size;
 }
 
 .rt-wrapper.rt-nested .rt-table-scroll {
@@ -2145,46 +2371,137 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 }
 
 .rt-expanded-row {
-  background: #f8fafc;
+  background: linear-gradient(180deg, #f8fafc 0%, #f3f6fb 100%);
 }
 
 .rt-expanded-cell {
-  padding: 10px 14px 12px 24px !important;
-  border-left: 3px solid var(--primary);
+  padding: 10px 12px 12px 12px !important;
   border-bottom: 1px solid var(--border);
   overflow: visible;
+}
+
+.rt-wrapper.rt-nested .rt-expanded-cell {
+  padding: 9px 10px 10px 10px !important;
+}
+
+.rt-table tbody tr.rt-expanded-row:last-child > .rt-expanded-cell {
+  border-bottom: none;
+  padding-bottom: 14px !important;
+}
+
+.nested-panel {
+  --nested-accent: #2563eb;
+  --nested-accent-soft: #eff6ff;
+  --nested-accent-text: #1d4ed8;
+  --anchor-arrow-x: 24px;
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--nested-accent);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  animation: nestedReveal 0.16s ease-out;
+}
+
+.nested-panel::before,
+.nested-panel::after {
+  content: '';
+  position: absolute;
+  left: var(--anchor-arrow-x);
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.nested-panel::before {
+  top: -7px;
+  border-left: 7px solid transparent;
+  border-right: 7px solid transparent;
+  border-bottom: 7px solid var(--nested-accent);
+  opacity: 0.45;
+}
+
+.nested-panel::after {
+  top: -5.5px;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-bottom: 6px solid #f8fafc;
+}
+
+.nested-panel.depth-tone-1 {
+  --nested-accent: #6366f1;
+  --nested-accent-soft: #eef2ff;
+  --nested-accent-text: #4338ca;
+}
+
+.nested-panel.depth-tone-2 {
+  --nested-accent: #0d9488;
+  --nested-accent-soft: #f0fdfa;
+  --nested-accent-text: #0f766e;
+}
+
+.nested-panel.depth-tone-3 {
+  --nested-accent: #d97706;
+  --nested-accent-soft: #fffbeb;
+  --nested-accent-text: #b45309;
+}
+
+@keyframes nestedReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .nested-header {
   position: sticky;
   top: 36px;
-  left: 0;
   z-index: 3;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: rgba(248, 250, 252, 0.96);
+  padding: 6px 10px;
+  border-radius: 7px 9px 0 0;
+  background: linear-gradient(
+    180deg,
+    rgba(248, 250, 252, 0.98) 0%,
+    rgba(241, 245, 249, 0.94) 100%
+  );
   backdrop-filter: blur(4px);
-  border: 1px solid var(--border-light);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.nested-depth-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--nested-accent);
+  box-shadow: 0 0 0 3px var(--nested-accent-soft);
+  flex-shrink: 0;
 }
 
 .nested-path-tag {
   display: inline-flex;
   align-items: center;
-  flex-shrink: 0;
-  max-width: calc(100% - 120px);
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: calc(100% - 170px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
-  color: var(--primary-dark);
-  background: var(--primary-soft);
+  color: var(--nested-accent-text);
+  background: var(--nested-accent-soft);
   padding: 2px 8px;
   border-radius: 6px;
 }
@@ -2192,22 +2509,56 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 .nested-kind-label {
   font-size: 11.5px;
   color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.nested-count-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: rgba(15, 23, 42, 0.04);
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .nested-close-btn {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text-secondary);
   font-size: 11.5px;
   padding: 2px 8px;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.15s ease;
 }
 
 .nested-close-btn:hover {
-  border-color: var(--primary);
-  color: var(--primary);
+  border-color: var(--nested-accent);
+  color: var(--nested-accent-text);
+  background: var(--nested-accent-soft);
+}
+
+.nested-body {
+  padding: 8px;
+  border-radius: 0 0 9px 7px;
+  background: var(--surface);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.nested-body > .rt-wrapper.rt-nested {
+  max-width: 100%;
+  border-color: var(--border);
+  box-shadow: none;
 }
 
 .rt-empty {
