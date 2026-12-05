@@ -367,7 +367,7 @@ const hasCustomDisplay = computed(() => {
   return (
     hiddenCount.value > 0 ||
     customOrder.value.length > 0 ||
-    globalShowTypeCol.value ||
+    (props.depth === 0 && globalShowTypeCol.value) ||
     hasCustomWidths.value
   )
 })
@@ -407,7 +407,9 @@ function resetFieldDisplay() {
   showAllFields()
   clearColumnWidths()
   customOrder.value = []
-  globalShowTypeCol.value = false
+  if (props.depth === 0) {
+    globalShowTypeCol.value = false
+  }
   fieldSearch.value = ''
 }
 
@@ -1144,6 +1146,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
       </button>
 
       <label
+        v-if="depth === 0"
         class="cfg-type-check"
         :class="{ active: globalShowTypeCol }"
         title="全局控制所有层级是否常驻显示类型列"
