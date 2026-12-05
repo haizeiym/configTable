@@ -1126,9 +1126,13 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   <div ref="wrapperRef" class="rt-wrapper" :class="{ 'rt-nested': depth > 0 }">
     <div v-if="keyError" class="rt-inline-error">{{ keyError }}</div>
 
-    <!-- Field Customization Bar (for Object & Object-Array tables) -->
-    <div v-if="(mode === 'object' || mode === 'object-array') && allRawFields.length > 0" class="rt-config-bar">
+    <!-- Field Customization Bar (for Object & Object-Array tables, plus root primitive arrays) -->
+    <div
+      v-if="((mode === 'object' || mode === 'object-array') && allRawFields.length > 0) || (mode === 'array' && depth === 0)"
+      class="rt-config-bar"
+    >
       <button
+        v-if="(mode === 'object' || mode === 'object-array') && allRawFields.length > 0"
         type="button"
         class="cfg-toggle-btn"
         :class="{ active: showFieldConfig || hasCustomDisplay }"
@@ -1138,6 +1142,15 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
         <span>字段自定义展示</span>
         <span class="cfg-count">{{ visibleFields.length }}/{{ allRawFields.length }}</span>
       </button>
+
+      <label
+        class="cfg-type-check"
+        :class="{ active: globalShowTypeCol }"
+        title="全局控制所有层级是否常驻显示类型列"
+      >
+        <input v-model="globalShowTypeCol" type="checkbox" />
+        <span>显示类型列</span>
+      </label>
 
       <span v-if="hiddenCount > 0" class="hidden-hint">
         <EyeOff :size="12" /> 已隐藏 {{ hiddenCount }} 个字段
@@ -1168,10 +1181,6 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
           placeholder="搜索字段名..."
         />
         <div class="cfg-quick-acts">
-          <label class="cfg-type-check" title="全局控制所有层级是否常驻显示类型列">
-            <input v-model="globalShowTypeCol" type="checkbox" />
-            <span>显示类型列</span>
-          </label>
           <button type="button" class="cfg-mini-btn" @click="showAllFields">
             <Eye :size="12" /> 全选
           </button>
@@ -2113,11 +2122,30 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 .cfg-type-check {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
   font-size: 12px;
+  font-weight: 500;
   color: var(--text-secondary);
-  margin-right: 6px;
   cursor: pointer;
+  user-select: none;
+  transition: all 0.15s;
+}
+
+.cfg-type-check input {
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.cfg-type-check:hover,
+.cfg-type-check.active {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
 }
 
 .cfg-mini-btn {
