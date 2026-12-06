@@ -172,11 +172,28 @@ export function revertPathChange(
   return cloned
 }
 
+export interface DiffHunk {
+  id: number
+  kind: 'added' | 'removed' | 'modified'
+  beforeValue: string
+  afterValue: string
+}
+
+export interface LineDiffSegment {
+  type: 'unchanged' | 'hunk'
+  hunkId: number | null
+  text?: string
+  beforeValue?: string
+  afterValue?: string
+}
+
 export interface UnifiedDiffLine {
   type: 'unchanged' | 'added' | 'removed'
   oldLine: number | null
   newLine: number | null
   content: string
+  hunkId: number | null
+  isHunkStart?: boolean
 }
 
 export interface SplitDiffRow {
@@ -186,6 +203,15 @@ export interface SplitDiffRow {
   rightLine: number | null
   rightContent: string
   rightType: 'unchanged' | 'added' | 'empty'
+  hunkId: number | null
+  isHunkStart?: boolean
+}
+
+export interface LineDiffResult {
+  unified: UnifiedDiffLine[]
+  split: SplitDiffRow[]
+  hunks: DiffHunk[]
+  segments: LineDiffSegment[]
 }
 
 function splitChunkLines(value: string): string[] {
@@ -196,16 +222,16 @@ function splitChunkLines(value: string): string[] {
   return lines
 }
 
-export function computeLineDiff(
-  beforeText: string,
-  afterText: string,
-): { unified: UnifiedDiffLine[]; split: SplitDiffRow[] } {
+export function computeLineDiff(beforeText: string, afterText: string): LineDiffResult {
   const parts = diffLines(beforeText, afterText)
   const unified: UnifiedDiffLine[] = []
   const split: SplitDiffRow[] = []
+  const hunks: DiffHunk[] = []
+  const segments: LineDiffSegment[] = []
 
   let oldLine = 1
   let newLine = 1
+  let nextHunkId = 0
 
   let i = 0
   while (i < parts.length) {
@@ -213,8 +239,9 @@ export function computeLineDiff(
     const lines = splitChunkLines(part.value)
 
     if (!part.added && !part.removed) {
+      segments.push({ type: 'unchanged', hunkId: null, text: part.value })
       for (const line of lines) {
-        unified.push({ type: 'unchanged', oldLine, newLine, content: line })
+        unified.push({ type: 'unchanged', oldLine, newLine, content: line, hunkId: null })
         split.push({
           leftLine: oldLine,
           leftContent: line,
@@ -222,6 +249,7 @@ export function computeLineDiff(
           rightLine: newLine,
           rightContent: line,
           rightType: 'unchanged',
+          hunkId: null,
         })
         oldLine++
         newLine++
@@ -232,15 +260,35 @@ export function computeLineDiff(
 
     // Pair consecutive removed + added blocks for clean side-by-side alignment
     if (part.removed && i + 1 < parts.length && parts[i + 1].added) {
-      const removedLines = lines
-      const addedLines = splitChunkLines(parts[i + 1].value)
+      const hunkId = nextHunkId++
+      const beforeValue = part.value
+      const afterValue = parts[i + 1].value
+      hunks.push({ id: hunkId, kind: 'modified', beforeValue, afterValue })
+      segments.push({ type: 'hunk', hunkId, beforeValue, afterValue })
 
-      for (const line of removedLines) {
-        unified.push({ type: 'removed', oldLine: oldLine++, newLine: null, content: line })
-      }
-      for (const line of addedLines) {
-        unified.push({ type: 'added', oldLine: null, newLine: newLine++, content: line })
-      }
+      const removedLines = lines
+      const addedLines = splitChunkLines(afterValue)
+
+      removedLines.forEach((line, idx) => {
+        unified.push({
+          type: 'removed',
+          oldLine: oldLine++,
+          newLine: null,
+          content: line,
+          hunkId,
+          isHunkStart: idx === 0,
+        })
+      })
+      addedLines.forEach((line, idx) => {
+        unified.push({
+          type: 'added',
+          oldLine: null,
+          newLine: newLine++,
+          content: line,
+          hunkId,
+          isHunkStart: removedLines.length === 0 && idx === 0,
+        })
+      })
 
       // Compute split lines using starting line numbers
       let lNum = oldLine - removedLines.length
@@ -256,6 +304,8 @@ export function computeLineDiff(
           rightLine: hasR ? rNum++ : null,
           rightContent: hasR ? addedLines[k] : '',
           rightType: hasR ? 'added' : 'empty',
+          hunkId,
+          isHunkStart: k === 0,
         })
       }
       i += 2
@@ -263,8 +313,18 @@ export function computeLineDiff(
     }
 
     if (part.removed) {
-      for (const line of lines) {
-        unified.push({ type: 'removed', oldLine, newLine: null, content: line })
+      const hunkId = nextHunkId++
+      hunks.push({ id: hunkId, kind: 'removed', beforeValue: part.value, afterValue: '' })
+      segments.push({ type: 'hunk', hunkId, beforeValue: part.value, afterValue: '' })
+      lines.forEach((line, idx) => {
+        unified.push({
+          type: 'removed',
+          oldLine,
+          newLine: null,
+          content: line,
+          hunkId,
+          isHunkStart: idx === 0,
+        })
         split.push({
           leftLine: oldLine,
           leftContent: line,
@@ -272,12 +332,24 @@ export function computeLineDiff(
           rightLine: null,
           rightContent: '',
           rightType: 'empty',
+          hunkId,
+          isHunkStart: idx === 0,
         })
         oldLine++
-      }
+      })
     } else if (part.added) {
-      for (const line of lines) {
-        unified.push({ type: 'added', oldLine: null, newLine, content: line })
+      const hunkId = nextHunkId++
+      hunks.push({ id: hunkId, kind: 'added', beforeValue: '', afterValue: part.value })
+      segments.push({ type: 'hunk', hunkId, beforeValue: '', afterValue: part.value })
+      lines.forEach((line, idx) => {
+        unified.push({
+          type: 'added',
+          oldLine: null,
+          newLine,
+          content: line,
+          hunkId,
+          isHunkStart: idx === 0,
+        })
         split.push({
           leftLine: null,
           leftContent: '',
@@ -285,12 +357,23 @@ export function computeLineDiff(
           rightLine: newLine,
           rightContent: line,
           rightType: 'added',
+          hunkId,
+          isHunkStart: idx === 0,
         })
         newLine++
-      }
+      })
     }
     i++
   }
 
-  return { unified, split }
+  return { unified, split, hunks, segments }
+}
+
+export function revertLineDiffHunk(segments: LineDiffSegment[], targetHunkId: number): string {
+  return segments
+    .map((seg) => {
+      if (seg.type === 'unchanged') return seg.text ?? ''
+      return seg.hunkId === targetHunkId ? (seg.beforeValue ?? '') : (seg.afterValue ?? '')
+    })
+    .join('')
 }

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RotateCcw, Check, GitCompare, ListTree, Columns2, AlignLeft } from 'lucide-vue-next'
 import type { ConfigFormat, DiffChange, PathSegment } from '../types/config'
-import { computeLineDiff } from '../utils/diff'
+import { computeLineDiff, revertLineDiffHunk } from '../utils/diff'
 import { formatValueDisplay, serializeConfig } from '../utils/parser'
 
 const props = defineProps<{
@@ -17,12 +17,31 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'revert-path', path: PathSegment[]): void
+  (e: 'revert-code-hunk', payload: { text: string; format: ConfigFormat }): void
   (e: 'revert-all'): void
   (e: 'accept-baseline'): void
 }>()
 
 const diffTab = ref<'structural' | 'split' | 'unified'>('structural')
 const codeFormat = ref<ConfigFormat>(props.format)
+const hoveredHunkId = ref<number | null>(null)
+
+watch(
+  () => props.format,
+  (nextFmt) => {
+    codeFormat.value = nextFmt
+  },
+)
+
+watch(
+  () => props.hasParseError,
+  (hasErr) => {
+    if (hasErr && diffTab.value === 'structural') {
+      diffTab.value = 'split'
+    }
+  },
+  { immediate: true },
+)
 
 const addedCount = computed(() => props.changes.filter((c) => c.kind === 'added').length)
 const modifiedCount = computed(() => props.changes.filter((c) => c.kind === 'modified').length)
@@ -48,6 +67,15 @@ function kindLabel(kind: DiffChange['kind']): string {
   if (kind === 'added') return '新增'
   if (kind === 'removed') return '删除'
   return '修改'
+}
+
+function onRevertHunk(hunkId: number) {
+  const nextText = revertLineDiffHunk(lineDiff.value.segments, hunkId)
+  hoveredHunkId.value = null
+  emit('revert-code-hunk', {
+    text: nextText,
+    format: props.hasParseError ? props.format : codeFormat.value,
+  })
 }
 </script>
 
@@ -174,19 +202,41 @@ function kindLabel(kind: DiffChange['kind']): string {
     <div v-else-if="diffTab === 'split'" class="code-diff-card">
       <div class="split-header">
         <div>修改前（基准版本）</div>
-        <div>修改后（当前版本）</div>
+        <div class="split-header-right">
+          <span>修改后（当前版本）</span>
+          <span class="hunk-count-hint">共 {{ lineDiff.hunks.length }} 处变更块</span>
+        </div>
       </div>
       <div class="split-body">
-        <div v-for="(row, idx) in lineDiff.split" :key="idx" class="split-row">
+        <div
+          v-for="(row, idx) in lineDiff.split"
+          :key="idx"
+          class="split-row"
+          :class="{
+            'hunk-hovered': hoveredHunkId !== null && row.hunkId === hoveredHunkId,
+            'hunk-start-row': row.isHunkStart,
+          }"
+        >
           <div class="split-pane" :class="`line-${row.leftType}`">
             <span class="ln">{{ row.leftLine ?? '' }}</span>
             <span class="prefix">{{ row.leftType === 'removed' ? '-' : ' ' }}</span>
             <span class="code-text">{{ row.leftContent }}</span>
           </div>
-          <div class="split-pane" :class="`line-${row.rightType}`">
+          <div class="split-pane split-pane-right" :class="`line-${row.rightType}`">
             <span class="ln">{{ row.rightLine ?? '' }}</span>
             <span class="prefix">{{ row.rightType === 'added' ? '+' : ' ' }}</span>
             <span class="code-text">{{ row.rightContent }}</span>
+            <button
+              v-if="row.isHunkStart && row.hunkId !== null"
+              type="button"
+              class="hunk-revert-btn"
+              title="将此变更块回退为基准版本"
+              @mouseenter="hoveredHunkId = row.hunkId"
+              @mouseleave="hoveredHunkId = null"
+              @click="onRevertHunk(row.hunkId)"
+            >
+              <RotateCcw :size="12" /> 回退此块
+            </button>
           </div>
         </div>
       </div>
@@ -194,12 +244,22 @@ function kindLabel(kind: DiffChange['kind']): string {
 
     <!-- UNIFIED CODE DIFF -->
     <div v-else class="code-diff-card">
+      <div class="unified-header">
+        <span>统一源码变更对比</span>
+        <span class="hunk-count-hint">共 {{ lineDiff.hunks.length }} 处变更块</span>
+      </div>
       <div class="unified-body">
         <div
           v-for="(line, idx) in lineDiff.unified"
           :key="idx"
           class="unified-row"
-          :class="`line-${line.type}`"
+          :class="[
+            `line-${line.type}`,
+            {
+              'hunk-hovered': hoveredHunkId !== null && line.hunkId === hoveredHunkId,
+              'hunk-start-row': line.isHunkStart,
+            },
+          ]"
         >
           <span class="ln">{{ line.oldLine ?? '' }}</span>
           <span class="ln">{{ line.newLine ?? '' }}</span>
@@ -207,6 +267,17 @@ function kindLabel(kind: DiffChange['kind']): string {
             {{ line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' ' }}
           </span>
           <span class="code-text">{{ line.content }}</span>
+          <button
+            v-if="line.isHunkStart && line.hunkId !== null"
+            type="button"
+            class="hunk-revert-btn"
+            title="将此变更块回退为基准版本"
+            @mouseenter="hoveredHunkId = line.hunkId"
+            @mouseleave="hoveredHunkId = null"
+            @click="onRevertHunk(line.hunkId)"
+          >
+            <RotateCcw :size="12" /> 回退此块
+          </button>
         </div>
       </div>
     </div>
@@ -509,6 +580,30 @@ function kindLabel(kind: DiffChange['kind']): string {
   border-right: 1px solid var(--border);
 }
 
+.split-header-right,
+.unified-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.unified-header {
+  padding: 8px 12px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.hunk-count-hint {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
 .split-body,
 .unified-body {
   overflow-x: auto;
@@ -524,9 +619,10 @@ function kindLabel(kind: DiffChange['kind']): string {
 
 .split-pane {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   line-height: 1.6;
   min-width: 0;
+  position: relative;
 }
 
 .split-pane:first-child {
@@ -535,9 +631,49 @@ function kindLabel(kind: DiffChange['kind']): string {
 
 .unified-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   line-height: 1.6;
   border-bottom: 1px solid var(--border-light);
+  position: relative;
+}
+
+.hunk-start-row {
+  border-top: 1px solid rgba(37, 99, 235, 0.16);
+}
+
+.hunk-hovered .split-pane,
+.unified-row.hunk-hovered {
+  box-shadow: inset 3px 0 0 var(--primary);
+  filter: saturate(1.18) brightness(0.97);
+}
+
+.hunk-revert-btn {
+  position: sticky;
+  right: 8px;
+  margin-left: auto;
+  margin-right: 8px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--primary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  transition: all 0.14s;
+}
+
+.hunk-revert-btn:hover {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
 }
 
 .ln {

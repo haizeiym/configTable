@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Table2,
   FileCode2,
@@ -8,6 +8,9 @@ import {
   Download,
   Copy,
   RotateCcw,
+  Undo2,
+  Redo2,
+  Save,
   ChevronsUpDown,
   ChevronsDownUp,
   FileJson,
@@ -29,6 +32,63 @@ import {
 } from './utils/parser'
 import { computeStructuralDiff, revertPathChange } from './utils/diff'
 
+interface FilePickerAcceptType {
+  description?: string
+  accept: Record<string, string[]>
+}
+
+interface LocalFileHandle {
+  kind: 'file'
+  name: string
+  getFile: () => Promise<File>
+  createWritable: () => Promise<{
+    write: (data: string) => Promise<void>
+    close: () => Promise<void>
+  }>
+  queryPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>
+  requestPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>
+}
+
+interface FileSystemWindow extends Window {
+  showOpenFilePicker?: (options?: {
+    multiple?: boolean
+    types?: FilePickerAcceptType[]
+  }) => Promise<LocalFileHandle[]>
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string
+    types?: FilePickerAcceptType[]
+  }) => Promise<LocalFileHandle>
+}
+
+interface DataTransferItemWithHandle extends DataTransferItem {
+  getAsFileSystemHandle?: () => Promise<{ kind: string } & Partial<LocalFileHandle>>
+}
+
+interface HistorySnapshot {
+  rawText: string
+  format: ConfigFormat
+  data: unknown
+  parseError: string | null
+  fileName: string
+}
+
+const FILE_PICKER_TYPES: FilePickerAcceptType[] = [
+  {
+    description: 'JSON / YAML 配置文件',
+    accept: {
+      'application/json': ['.json'],
+      'text/yaml': ['.yaml', '.yml'],
+      'text/plain': ['.txt'],
+    },
+  },
+]
+
+const isMac =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+const undoShortcutLabel = isMac ? '⌘Z' : 'Ctrl+Z'
+const redoShortcutLabel = isMac ? '⇧⌘Z' : 'Ctrl+Shift+Z'
+const saveShortcutLabel = isMac ? '⌘S' : 'Ctrl+S'
+
 // Initial sample
 const initialSample = SAMPLE_CONFIGS[0]
 const initialParsed = parseConfig(initialSample.content, initialSample.format)
@@ -36,12 +96,86 @@ const initialParsed = parseConfig(initialSample.content, initialSample.format)
 const fileName = ref<string>(initialSample.name)
 const format = ref<ConfigFormat>(initialSample.format)
 const viewMode = ref<ViewMode>('table')
+const fileHandle = ref<LocalFileHandle | null>(null)
+const isSaving = ref(false)
 
 const originalData = ref<unknown>(initialParsed.ok ? deepClone(initialParsed.data) : null)
 const currentData = ref<unknown>(initialParsed.ok ? deepClone(initialParsed.data) : null)
 const originalRawText = ref<string>(initialSample.content)
 const rawText = ref<string>(initialSample.content)
 const parseError = ref<string | null>(initialParsed.ok ? null : initialParsed.error)
+
+// Undo / Redo history stack
+const MAX_HISTORY = 100
+const undoStack = ref<HistorySnapshot[]>([])
+const redoStack = ref<HistorySnapshot[]>([])
+let lastHistoryMeta: { key: string; time: number } | null = null
+
+const canUndo = computed(() => undoStack.value.length > 0)
+const canRedo = computed(() => redoStack.value.length > 0)
+
+function createSnapshot(): HistorySnapshot {
+  return {
+    rawText: rawText.value,
+    format: format.value,
+    data: deepClone(currentData.value),
+    parseError: parseError.value,
+    fileName: fileName.value,
+  }
+}
+
+function pushHistory(coalesceKey?: string) {
+  const now = Date.now()
+  if (
+    coalesceKey &&
+    lastHistoryMeta &&
+    lastHistoryMeta.key === coalesceKey &&
+    now - lastHistoryMeta.time < 500 &&
+    undoStack.value.length > 0
+  ) {
+    lastHistoryMeta.time = now
+    redoStack.value = []
+    return
+  }
+
+  undoStack.value.push(createSnapshot())
+  if (undoStack.value.length > MAX_HISTORY) {
+    undoStack.value.shift()
+  }
+  redoStack.value = []
+  lastHistoryMeta = coalesceKey ? { key: coalesceKey, time: now } : null
+}
+
+function clearHistory() {
+  undoStack.value = []
+  redoStack.value = []
+  lastHistoryMeta = null
+}
+
+function applySnapshot(snap: HistorySnapshot) {
+  rawText.value = snap.rawText
+  format.value = snap.format
+  currentData.value = deepClone(snap.data)
+  parseError.value = snap.parseError
+  fileName.value = snap.fileName
+  lastHistoryMeta = null
+}
+
+function undo() {
+  const prev = undoStack.value.pop()
+  if (!prev) return
+  redoStack.value.push(createSnapshot())
+  applySnapshot(prev)
+  showToast('已回退上一步修改')
+}
+
+function redo() {
+  const next = redoStack.value.pop()
+  if (!next) return
+  undoStack.value.push(createSnapshot())
+  applySnapshot(next)
+  showToast('已重做修改')
+}
 
 const expandSignal = ref<ExpandSignal>({ mode: 'collapse', version: 0 })
 const documentKey = ref(0)
@@ -88,15 +222,22 @@ function showToast(msg: string) {
   }, 2400)
 }
 
-function loadContent(content: string, name: string, hint?: ConfigFormat) {
+function loadContent(
+  content: string,
+  name: string,
+  hint?: ConfigFormat,
+  handle: LocalFileHandle | null = null,
+) {
   const detected = hint ?? detectFormat(name, content)
   const parsed = parseConfig(content, detected)
 
   fileName.value = name
+  fileHandle.value = handle
   format.value = parsed.format
   rawText.value = content
   originalRawText.value = content
   documentKey.value++
+  clearHistory()
 
   if (parsed.ok) {
     parseError.value = null
@@ -113,25 +254,45 @@ function loadContent(content: string, name: string, hint?: ConfigFormat) {
 }
 
 function onModalImport(payload: { content: string; name: string; formatHint?: ConfigFormat }) {
-  loadContent(payload.content, payload.name, payload.formatHint)
+  loadContent(payload.content, payload.name, payload.formatHint, null)
   showToast(`已导入：${payload.name}`)
 }
 
 function onSelectSample(sample: SampleConfig) {
-  loadContent(sample.content, sample.name, sample.format)
+  loadContent(sample.content, sample.name, sample.format, null)
   showToast(`已加载示例：${sample.name}`)
 }
 
-function triggerFileOpen() {
+async function triggerFileOpen() {
+  const fsWindow = window as FileSystemWindow
+  if (typeof fsWindow.showOpenFilePicker === 'function') {
+    try {
+      const [handle] = await fsWindow.showOpenFilePicker({
+        multiple: false,
+        types: FILE_PICKER_TYPES,
+      })
+      if (!handle) return
+      const file = await handle.getFile()
+      const content = await file.text()
+      loadContent(content, file.name, undefined, handle)
+      showToast(`已打开本地文件：${file.name}（支持直接保存）`)
+      return
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return
+      }
+      // Fall back to classic file input when picker is blocked/unavailable
+    }
+  }
   fileInputRef.value?.click()
 }
 
-function handleFileRead(file: File) {
+function handleFileRead(file: File, handle: LocalFileHandle | null = null) {
   const reader = new FileReader()
   reader.onload = () => {
     const content = typeof reader.result === 'string' ? reader.result : ''
-    loadContent(content, file.name)
-    showToast(`已导入文件：${file.name}`)
+    loadContent(content, file.name, undefined, handle)
+    showToast(handle ? `已导入本地文件：${file.name}（支持直接保存）` : `已导入文件：${file.name}`)
   }
   reader.readAsText(file)
 }
@@ -140,26 +301,51 @@ function onFileChange(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (file) {
-    handleFileRead(file)
+    handleFileRead(file, null)
     input.value = ''
   }
 }
 
-function onDrop(event: DragEvent) {
+async function onDrop(event: DragEvent) {
   isDragging.value = false
+  const firstItem = event.dataTransfer?.items?.[0] as DataTransferItemWithHandle | undefined
+  if (firstItem && typeof firstItem.getAsFileSystemHandle === 'function') {
+    try {
+      const handle = await firstItem.getAsFileSystemHandle()
+      if (handle && handle.kind === 'file' && typeof handle.getFile === 'function') {
+        const fileHandleObj = handle as LocalFileHandle
+        const file = await fileHandleObj.getFile()
+        const content = await file.text()
+        loadContent(content, file.name, undefined, fileHandleObj)
+        showToast(`已导入本地文件：${file.name}（支持直接保存）`)
+        return
+      }
+    } catch {
+      // Fall back to standard DataTransfer file
+    }
+  }
   const file = event.dataTransfer?.files?.[0]
   if (file) {
-    handleFileRead(file)
+    handleFileRead(file, null)
   }
 }
 
 function onTableUpdate(nextData: Record<string, unknown> | unknown[]) {
+  const nextRaw = serializeConfig(nextData, format.value)
+  if (nextRaw === rawText.value && !parseError.value) return
+  const active = document.activeElement
+  const isTextTyping =
+    active instanceof HTMLInputElement &&
+    (active.type === 'text' || active.type === 'number' || active.type === 'search')
+  pushHistory(isTextTyping ? 'table-typing' : undefined)
   currentData.value = nextData
   parseError.value = null
-  rawText.value = serializeConfig(nextData, format.value)
+  rawText.value = nextRaw
 }
 
 function onCodeTextUpdate(nextText: string) {
+  if (nextText === rawText.value) return
+  pushHistory('code-typing')
   rawText.value = nextText
   const parsed = parseConfig(nextText, format.value)
   if (parsed.ok) {
@@ -172,6 +358,7 @@ function onCodeTextUpdate(nextText: string) {
 
 function onChangeFormat(nextFormat: ConfigFormat) {
   if (nextFormat === format.value) return
+  pushHistory()
   format.value = nextFormat
   if (!parseError.value) {
     rawText.value = serializeConfig(currentData.value, nextFormat)
@@ -182,7 +369,11 @@ function onChangeFormat(nextFormat: ConfigFormat) {
 
 function onBeautify() {
   if (parseError.value) return
-  rawText.value = serializeConfig(currentData.value, format.value)
+  const formatted = serializeConfig(currentData.value, format.value)
+  if (formatted !== rawText.value) {
+    pushHistory()
+    rawText.value = formatted
+  }
   showToast(`已按 ${format.value.toUpperCase()} 格式美化`)
 }
 
@@ -191,6 +382,7 @@ function triggerExpandAll(mode: 'expand' | 'collapse') {
 }
 
 function onRevertPath(path: PathSegment[]) {
+  pushHistory()
   const reverted = revertPathChange(originalData.value, currentData.value, path)
   currentData.value = reverted
   parseError.value = null
@@ -198,7 +390,30 @@ function onRevertPath(path: PathSegment[]) {
   showToast('已撤销该字段修改')
 }
 
+function onRevertCodeHunk(payload: { text: string; format: ConfigFormat }) {
+  const parsed = parseConfig(payload.text, payload.format)
+  if (parsed.ok) {
+    pushHistory()
+    currentData.value = parsed.data
+    parseError.value = null
+    rawText.value =
+      payload.format === format.value ? payload.text : serializeConfig(parsed.data, format.value)
+    showToast('已回退该变更块')
+    return
+  }
+
+  if (payload.format === format.value) {
+    pushHistory()
+    rawText.value = payload.text
+    parseError.value = parsed.error
+    showToast('已回退该变更块（当前源码存在语法错误，请检查）')
+  } else {
+    showToast(`该变更块回退后无法解析为合法 ${payload.format.toUpperCase()}，请切回原格式或在结构化对比中撤销`)
+  }
+}
+
 function onRevertAll() {
+  pushHistory()
   if (originalData.value !== null || !parseError.value) {
     currentData.value = deepClone(originalData.value)
     rawText.value = serializeConfig(originalData.value, format.value)
@@ -215,6 +430,138 @@ function onAcceptBaseline() {
   originalRawText.value = rawText.value
   showToast('已将当前内容设为新的对比基准')
 }
+
+async function writeToHandle(handle: LocalFileHandle, content: string): Promise<boolean> {
+  if (typeof handle.queryPermission === 'function') {
+    let state = await handle.queryPermission({ mode: 'readwrite' })
+    if (state !== 'granted' && typeof handle.requestPermission === 'function') {
+      state = await handle.requestPermission({ mode: 'readwrite' })
+    }
+    if (state !== 'granted') {
+      return false
+    }
+  }
+  const writable = await handle.createWritable()
+  await writable.write(content)
+  await writable.close()
+  return true
+}
+
+function syncBaselineAfterSave() {
+  originalRawText.value = rawText.value
+  if (!parseError.value) {
+    originalData.value = deepClone(currentData.value)
+  }
+}
+
+async function saveFile() {
+  if (isSaving.value) return
+  isSaving.value = true
+  try {
+    // 1. Directly overwrite the linked local source file when available
+    if (fileHandle.value) {
+      const ok = await writeToHandle(fileHandle.value, rawText.value)
+      if (ok) {
+        syncBaselineAfterSave()
+        showToast(`已保存到源文件：${fileHandle.value.name}`)
+        return
+      }
+      showToast('未获得写入权限，已取消保存')
+      return
+    }
+
+    // 2. Otherwise use Save File Picker (binds handle for future one-click saves)
+    const fsWindow = window as FileSystemWindow
+    if (typeof fsWindow.showSaveFilePicker === 'function') {
+      const handle = await fsWindow.showSaveFilePicker({
+        suggestedName: fileName.value,
+        types: FILE_PICKER_TYPES,
+      })
+      const ok = await writeToHandle(handle, rawText.value)
+      if (ok) {
+        fileHandle.value = handle
+        fileName.value = handle.name
+        syncBaselineAfterSave()
+        showToast(`已保存并关联源文件：${handle.name}`)
+      }
+      return
+    }
+
+    // 3. Fallback for browsers without File System Access API
+    downloadFile()
+    syncBaselineAfterSave()
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    showToast(`保存失败：${msg}`)
+  } finally {
+    isSaving.value = false
+  }
+}
+
+function isDraftOrModalInput(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.closest('.modal-card')) return true
+  if (
+    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') &&
+    target.closest('.add-row-form, .add-col-form, .field-mgr-panel, .col-filter-box')
+  ) {
+    return true
+  }
+  return false
+}
+
+function onGlobalKeyDown(event: KeyboardEvent) {
+  const mod = event.metaKey || event.ctrlKey
+  if (!mod || event.altKey) return
+
+  const key = event.key.toLowerCase()
+
+  // Cmd/Ctrl + S => Save source file
+  if (key === 's') {
+    event.preventDefault()
+    if (!importModalOpen.value) {
+      void saveFile()
+    }
+    return
+  }
+
+  if (importModalOpen.value || isDraftOrModalInput(event.target)) {
+    return
+  }
+
+  // Cmd/Ctrl + Z => Undo; Cmd/Ctrl + Shift + Z => Redo
+  if (key === 'z') {
+    if (event.shiftKey) {
+      if (canRedo.value) {
+        event.preventDefault()
+        redo()
+      }
+    } else if (canUndo.value) {
+      event.preventDefault()
+      undo()
+    }
+    return
+  }
+
+  // Ctrl + Y => Redo (Windows/Linux)
+  if (key === 'y' && !event.shiftKey && !event.metaKey) {
+    if (canRedo.value) {
+      event.preventDefault()
+      redo()
+    }
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeyDown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeyDown)
+})
 
 async function copyContent() {
   try {
@@ -267,6 +614,9 @@ function downloadFile() {
       <div class="file-meta">
         <span class="file-name">{{ fileName }}</span>
         <span class="fmt-badge" :class="format">{{ format.toUpperCase() }}</span>
+        <span v-if="fileHandle" class="linked-badge" title="已关联本地源文件，点击保存可直接覆写">
+          已关联源文件
+        </span>
         <span v-if="changeCount > 0" class="dirty-badge">
           已修改 · {{ changeCount }} 处
         </span>
@@ -305,6 +655,39 @@ function downloadFile() {
           </select>
         </div>
 
+        <button
+          type="button"
+          class="btn icon-only"
+          :disabled="!canUndo"
+          :title="`撤销上一步修改 (${undoShortcutLabel})`"
+          @click="undo"
+        >
+          <Undo2 :size="15" />
+        </button>
+        <button
+          type="button"
+          class="btn icon-only"
+          :disabled="!canRedo"
+          :title="`重做 (${redoShortcutLabel})`"
+          @click="redo"
+        >
+          <Redo2 :size="15" />
+        </button>
+
+        <button
+          type="button"
+          class="btn save-btn"
+          :class="{ dirty: changeCount > 0 }"
+          :disabled="isSaving"
+          :title="
+            fileHandle
+              ? `直接保存到源文件 ${fileHandle.name} (${saveShortcutLabel})`
+              : `保存到本地文件 (${saveShortcutLabel})`
+          "
+          @click="saveFile"
+        >
+          <Save :size="15" /> {{ isSaving ? '保存中...' : '保存' }}
+        </button>
         <button type="button" class="btn" title="复制源码" @click="copyContent">
           <Copy :size="15" /> 复制
         </button>
@@ -398,6 +781,7 @@ function downloadFile() {
         :format="format"
         :changes="diffChanges"
         @revert-path="onRevertPath"
+        @revert-code-hunk="onRevertCodeHunk"
         @revert-all="onRevertAll"
         @accept-baseline="onAcceptBaseline"
       />
@@ -534,6 +918,31 @@ function downloadFile() {
   color: var(--primary);
   font-size: 11.5px;
   font-weight: 600;
+}
+
+.linked-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--success-soft);
+  color: var(--success);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.btn.icon-only {
+  padding: 7px 9px;
+}
+
+.btn.save-btn.dirty {
+  background: var(--success);
+  border-color: var(--success);
+  color: #fff;
+}
+
+.btn.save-btn.dirty:hover:not(:disabled) {
+  background: #15803d;
+  border-color: #15803d;
+  color: #fff;
 }
 
 .header-actions {
