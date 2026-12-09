@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch, type Ref } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch, watchEffect, type Ref } from 'vue'
 import {
   ChevronRight,
   ChevronDown,
@@ -42,10 +42,12 @@ const props = withDefaults(
     path?: PathSegment[]
     depth?: number
     expandSignal?: ExpandSignal
+    toolsAnchorId?: string
   }>(),
   {
     path: () => [],
     depth: 0,
+    toolsAnchorId: '',
   },
 )
 
@@ -55,6 +57,31 @@ const emit = defineEmits<{
 
 const VALUE_TYPES: ValueType[] = ['string', 'number', 'boolean', 'null', 'object', 'array']
 const instanceId = `rt-${Math.random().toString(36).slice(2, 10)}`
+
+function headerToolsId(expandId: string): string {
+  return `rt-tools-${instanceId}-${expandId.replace(/[^A-Za-z0-9_-]/g, '-')}`
+}
+
+interface NestedFieldTool {
+  active: boolean
+  title: string
+  toggle: () => void
+}
+
+const nestedFieldTools = reactive<Record<string, NestedFieldTool>>({})
+
+function registerChildFieldTool(id: string, tool: NestedFieldTool | null) {
+  if (!id) return
+  if (tool) nestedFieldTools[id] = tool
+  else delete nestedFieldTools[id]
+}
+
+provide('registerNestedFieldTool', registerChildFieldTool)
+
+const registerNestedFieldTool = inject<typeof registerChildFieldTool | null>(
+  'registerNestedFieldTool',
+  null,
+)
 
 const KEY_INPUT_FONT =
   "600 12.5px 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
@@ -393,6 +420,33 @@ const hasCustomDisplay = computed(() => {
   )
 })
 
+const canCustomizeFields = computed(
+  () =>
+    (mode.value === 'object' || mode.value === 'object-array') && allRawFields.value.length > 0,
+)
+
+const showConfigBar = computed(() => {
+  if (props.depth === 0) return canCustomizeFields.value || mode.value === 'array'
+  return canCustomizeFields.value && hasCustomDisplay.value
+})
+
+watchEffect((onCleanup) => {
+  if (!registerNestedFieldTool || !props.toolsAnchorId || props.depth === 0) return
+  const anchorId = props.toolsAnchorId
+  if (!canCustomizeFields.value) {
+    registerNestedFieldTool(anchorId, null)
+  } else {
+    registerNestedFieldTool(anchorId, {
+      active: showFieldConfig.value || hasCustomDisplay.value,
+      title: `字段自定义展示 ${visibleFields.value.length}/${allRawFields.value.length}`,
+      toggle: () => {
+        showFieldConfig.value = !showFieldConfig.value
+      },
+    })
+  }
+  onCleanup(() => registerNestedFieldTool(anchorId, null))
+})
+
 function toggleFieldVisible(field: string) {
   if (hiddenFields[field]) {
     delete hiddenFields[field]
@@ -536,7 +590,7 @@ const PATH_TAG_FONT =
 
 function nestedHeaderMinWidth(segments: PathSegment[]): number {
   const text = measureTextWidth(nestedHeaderText(segments), PATH_TAG_FONT)
-  return Math.ceil(text + 232)
+  return Math.ceil(text + 268)
 }
 
 function fallbackPanelWidth(expandId: string): number {
@@ -1231,12 +1285,9 @@ function duplicateArrayItem(idx: number) {
     <div v-if="keyError" class="rt-inline-error">{{ keyError }}</div>
 
     <!-- Field Customization Bar (for Object & Object-Array tables, plus root primitive arrays) -->
-    <div
-      v-if="((mode === 'object' || mode === 'object-array') && allRawFields.length > 0) || (mode === 'array' && depth === 0)"
-      class="rt-config-bar"
-    >
+    <div v-if="showConfigBar" class="rt-config-bar">
       <button
-        v-if="(mode === 'object' || mode === 'object-array') && allRawFields.length > 0"
+        v-if="depth === 0 && canCustomizeFields"
         type="button"
         class="cfg-toggle-btn"
         :class="{ active: showFieldConfig || hasCustomDisplay }"
@@ -1547,6 +1598,16 @@ function duplicateArrayItem(idx: number) {
                       </span>
                       <span class="nested-count-pill">{{ getContainerSummary(val).badge }}</span>
                       <button
+                        v-if="nestedFieldTools[headerToolsId(`key:${key}`)]"
+                        type="button"
+                        class="nested-fields-btn"
+                        :class="{ active: nestedFieldTools[headerToolsId(`key:${key}`)]?.active }"
+                        :title="nestedFieldTools[headerToolsId(`key:${key}`)]?.title"
+                        @click="nestedFieldTools[headerToolsId(`key:${key}`)]?.toggle()"
+                      >
+                        <SlidersHorizontal :size="13" />
+                      </button>
+                      <button
                         type="button"
                         class="nested-close-btn"
                         @click="toggleExpandKey(key)"
@@ -1561,6 +1622,7 @@ function duplicateArrayItem(idx: number) {
                         :path="[...path, key]"
                         :depth="depth + 1"
                         :expand-signal="expandSignal"
+                        :tools-anchor-id="headerToolsId(`key:${key}`)"
                         @update:model-value="(next) => updateObjectValue(key, next)"
                       />
                     </div>
@@ -1820,6 +1882,16 @@ function duplicateArrayItem(idx: number) {
                         {{ getContainerSummary(row[expCol] as Record<string, unknown> | unknown[]).badge }}
                       </span>
                       <button
+                        v-if="nestedFieldTools[headerToolsId(`cell:${rowIdx}::${expCol}`)]"
+                        type="button"
+                        class="nested-fields-btn"
+                        :class="{ active: nestedFieldTools[headerToolsId(`cell:${rowIdx}::${expCol}`)]?.active }"
+                        :title="nestedFieldTools[headerToolsId(`cell:${rowIdx}::${expCol}`)]?.title"
+                        @click="nestedFieldTools[headerToolsId(`cell:${rowIdx}::${expCol}`)]?.toggle()"
+                      >
+                        <SlidersHorizontal :size="13" />
+                      </button>
+                      <button
                         type="button"
                         class="nested-close-btn"
                         @click="toggleExpandCell(rowIdx, expCol)"
@@ -1834,6 +1906,7 @@ function duplicateArrayItem(idx: number) {
                         :path="[...path, rowIdx, expCol]"
                         :depth="depth + 1"
                         :expand-signal="expandSignal"
+                        :tools-anchor-id="headerToolsId(`cell:${rowIdx}::${expCol}`)"
                         @update:model-value="(next) => updateCell(rowIdx, expCol, next)"
                       />
                     </div>
@@ -2057,6 +2130,16 @@ function duplicateArrayItem(idx: number) {
                       </span>
                       <span class="nested-count-pill">{{ getContainerSummary(item).badge }}</span>
                       <button
+                        v-if="nestedFieldTools[headerToolsId(`key:${idx}`)]"
+                        type="button"
+                        class="nested-fields-btn"
+                        :class="{ active: nestedFieldTools[headerToolsId(`key:${idx}`)]?.active }"
+                        :title="nestedFieldTools[headerToolsId(`key:${idx}`)]?.title"
+                        @click="nestedFieldTools[headerToolsId(`key:${idx}`)]?.toggle()"
+                      >
+                        <SlidersHorizontal :size="13" />
+                      </button>
+                      <button
                         type="button"
                         class="nested-close-btn"
                         @click="toggleExpandKey(String(idx))"
@@ -2071,6 +2154,7 @@ function duplicateArrayItem(idx: number) {
                         :path="[...path, idx]"
                         :depth="depth + 1"
                         :expand-signal="expandSignal"
+                        :tools-anchor-id="headerToolsId(`key:${idx}`)"
                         @update:model-value="(next) => updateArrayItem(idx, next)"
                       />
                     </div>
@@ -2976,8 +3060,34 @@ function duplicateArrayItem(idx: number) {
   flex-shrink: 0;
 }
 
-.nested-close-btn {
+.nested-fields-btn {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.15s ease;
+}
+
+.nested-fields-btn:hover,
+.nested-fields-btn.active {
+  border-color: var(--nested-accent);
+  color: var(--nested-accent-text);
+  background: var(--nested-accent-soft);
+}
+
+.nested-header:not(:has(.nested-fields-btn)) .nested-close-btn {
+  margin-left: auto;
+}
+
+.nested-close-btn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
