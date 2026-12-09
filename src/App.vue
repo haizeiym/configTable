@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import {
   Table2,
   FileCode2,
@@ -16,6 +16,8 @@ import {
   FileJson,
   Check,
   Globe,
+  Clock,
+  X,
 } from 'lucide-vue-next'
 import RecursiveTable from './components/RecursiveTable.vue'
 import CodeEditorView from './components/CodeEditorView.vue'
@@ -32,6 +34,12 @@ import {
 } from './utils/parser'
 import { computeStructuralDiff, revertPathChange } from './utils/diff'
 import { APP_TOAST_KEY, copyText } from './utils/clipboard'
+import {
+  forgetLocalFile,
+  listRecentLocalFiles,
+  rememberLocalFile,
+  type RecentLocalFile,
+} from './utils/recentFiles'
 
 interface FilePickerAcceptType {
   description?: string
@@ -98,6 +106,9 @@ const fileName = ref<string>(initialSample.name)
 const format = ref<ConfigFormat>(initialSample.format)
 const viewMode = ref<ViewMode>('table')
 const fileHandle = ref<LocalFileHandle | null>(null)
+const recentFiles = ref<RecentLocalFile[]>([])
+const recentMenuOpen = ref(false)
+const recentMenuRef = ref<HTMLElement | null>(null)
 const isSaving = ref(false)
 
 const originalData = ref<unknown>(initialParsed.ok ? deepClone(initialParsed.data) : null)
@@ -278,6 +289,7 @@ async function triggerFileOpen() {
       const file = await handle.getFile()
       const content = await file.text()
       loadContent(content, file.name, undefined, handle)
+      void trackLocalFile(handle)
       showToast(`已打开本地文件：${file.name}（支持直接保存）`)
       return
     } catch (err) {
@@ -320,6 +332,7 @@ async function onDrop(event: DragEvent) {
         const file = await fileHandleObj.getFile()
         const content = await file.text()
         loadContent(content, file.name, undefined, fileHandleObj)
+        void trackLocalFile(fileHandleObj)
         showToast(`已导入本地文件：${file.name}（支持直接保存）`)
         return
       }
@@ -466,6 +479,7 @@ async function saveFile() {
       const ok = await writeToHandle(fileHandle.value, rawText.value)
       if (ok) {
         syncBaselineAfterSave()
+        void trackLocalFile(fileHandle.value)
         showToast(`已保存到源文件：${fileHandle.value.name}`)
         return
       }
@@ -485,6 +499,7 @@ async function saveFile() {
         fileHandle.value = handle
         fileName.value = handle.name
         syncBaselineAfterSave()
+        void trackLocalFile(handle)
         showToast(`已保存并关联源文件：${handle.name}`)
       }
       return
@@ -560,11 +575,91 @@ function onGlobalKeyDown(event: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeyDown)
+  void refreshRecentFiles()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown)
+  window.removeEventListener('pointerdown', onRecentMenuPointerDown)
 })
+
+function onRecentMenuPointerDown(event: PointerEvent) {
+  if (!recentMenuRef.value?.contains(event.target as Node)) {
+    recentMenuOpen.value = false
+  }
+}
+
+watch(recentMenuOpen, (open) => {
+  if (open) {
+    window.addEventListener('pointerdown', onRecentMenuPointerDown)
+  } else {
+    window.removeEventListener('pointerdown', onRecentMenuPointerDown)
+  }
+})
+
+async function refreshRecentFiles() {
+  recentFiles.value = await listRecentLocalFiles()
+}
+
+async function trackLocalFile(handle: LocalFileHandle) {
+  try {
+    await rememberLocalFile(handle)
+    await refreshRecentFiles()
+  } catch (error) {
+    console.error('更新最近本地文件失败', error)
+  }
+}
+
+async function reopenRecentFile(item: RecentLocalFile) {
+  recentMenuOpen.value = false
+  const handle = item.handle as LocalFileHandle
+  try {
+    if (typeof handle.getFile !== 'function') {
+      throw new DOMException('记录已失效', 'NotFoundError')
+    }
+    if (typeof handle.queryPermission === 'function') {
+      let state = await handle.queryPermission({ mode: 'read' })
+      if (state !== 'granted' && typeof handle.requestPermission === 'function') {
+        state = await handle.requestPermission({ mode: 'read' })
+      }
+      if (state !== 'granted') {
+        showToast('未获得读取权限，已取消打开')
+        return
+      }
+    }
+    const file = await handle.getFile()
+    const content = await file.text()
+    loadContent(content, file.name, undefined, handle)
+    void trackLocalFile(handle)
+    showToast(`已打开本地文件：${file.name}`)
+  } catch (error) {
+    const name = error instanceof DOMException ? error.name : ''
+    if (name === 'NotFoundError' || name === 'NotAllowedError' || name === 'SecurityError') {
+      try {
+        await forgetLocalFile(item.id)
+        await refreshRecentFiles()
+      } catch (removeError) {
+        console.error('移除失效本地文件记录失败', removeError)
+      }
+      showToast('该文件已无法访问，已从最近记录中移除')
+      return
+    }
+    console.error('重新打开本地文件失败', error)
+    const msg = error instanceof Error ? error.message : String(error)
+    showToast(`打开失败：${msg}`)
+  }
+}
+
+async function removeRecentFile(item: RecentLocalFile) {
+  try {
+    await forgetLocalFile(item.id)
+    await refreshRecentFiles()
+    if (recentFiles.value.length === 0) recentMenuOpen.value = false
+  } catch (error) {
+    console.error('移除最近本地文件失败', error)
+    showToast('移除记录失败')
+  }
+}
 
 async function copyContent() {
   try {
@@ -637,6 +732,36 @@ function downloadFile() {
         <button type="button" class="btn primary" @click="triggerFileOpen">
           <Upload :size="15" /> 本地文件
         </button>
+        <div v-if="recentFiles.length > 0" ref="recentMenuRef" class="recent-local">
+          <button
+            type="button"
+            class="btn"
+            title="最近打开的本地文件"
+            @click="recentMenuOpen = !recentMenuOpen"
+          >
+            <Clock :size="15" /> 最近
+          </button>
+          <div v-if="recentMenuOpen" class="recent-local-menu" role="menu">
+            <div v-for="item in recentFiles" :key="item.id" class="recent-local-item">
+              <button
+                type="button"
+                class="recent-local-name"
+                :title="`重新打开 ${item.name}`"
+                @click="reopenRecentFile(item)"
+              >
+                {{ item.name }}
+              </button>
+              <button
+                type="button"
+                class="recent-local-remove"
+                title="从最近记录中移除"
+                @click="removeRecentFile(item)"
+              >
+                <X :size="12" />
+              </button>
+            </div>
+          </div>
+        </div>
         <button type="button" class="btn" @click="importModalOpen = true">
           <Globe :size="15" /> 在线 / 粘贴
         </button>
@@ -954,6 +1079,78 @@ function downloadFile() {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.recent-local {
+  position: relative;
+}
+
+.recent-local-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  width: 260px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.12);
+}
+
+.recent-local-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+
+.recent-local-item:hover {
+  background: var(--primary-soft);
+}
+
+.recent-local-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.recent-local-item:hover .recent-local-name {
+  color: var(--primary);
+}
+
+.recent-local-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.recent-local-remove:hover {
+  background: var(--danger-soft, #fee2e2);
+  color: var(--danger, #dc2626);
 }
 
 .btn {

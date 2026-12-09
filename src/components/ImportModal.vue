@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { Globe, ClipboardPaste, X, Loader2, AlertCircle, Clock, Link2 } from 'lucide-vue-next'
 import type { ConfigFormat } from '../types/config'
 import { detectFormat } from '../utils/parser'
+import { RECENT_RECORD_LIMIT } from '../utils/recentFiles'
 
 const RECENT_URLS_KEY = 'configTable.recentUrls'
 
@@ -22,6 +23,24 @@ const urlInput = ref('')
 const loading = ref(false)
 const urlError = ref<string | null>(null)
 const recentUrls = ref<string[]>(loadRecentUrls())
+
+function splitRecentUrl(raw: string): { host: string; path: string } {
+  try {
+    const parsed = new URL(raw)
+    const path = `${parsed.pathname}${parsed.search}${parsed.hash}`
+    return {
+      host: parsed.host,
+      path: path === '/' ? '' : path,
+    }
+  } catch (error) {
+    console.warn('解析最近地址失败', error)
+    return { host: raw, path: '' }
+  }
+}
+
+const recentUrlItems = computed(() =>
+  recentUrls.value.map((url) => ({ url, ...splitRecentUrl(url) })),
+)
 
 const PRESET_URLS = [
   {
@@ -43,14 +62,14 @@ function loadRecentUrls(): string[] {
   try {
     const raw = localStorage.getItem(RECENT_URLS_KEY)
     const parsed = raw ? JSON.parse(raw) : []
-    return Array.isArray(parsed) ? parsed.slice(0, 6) : []
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string').slice(0, RECENT_RECORD_LIMIT) : []
   } catch {
     return []
   }
 }
 
 function saveRecentUrl(url: string) {
-  const next = [url, ...recentUrls.value.filter((u) => u !== url)].slice(0, 6)
+  const next = [url, ...recentUrls.value.filter((u) => u !== url)].slice(0, RECENT_RECORD_LIMIT)
   recentUrls.value = next
   try {
     localStorage.setItem(RECENT_URLS_KEY, JSON.stringify(next))
@@ -222,18 +241,23 @@ function submitPaste() {
             </div>
           </div>
 
-          <div v-if="recentUrls.length > 0" class="section-block">
-            <div class="section-title"><Clock :size="13" /> 最近导入</div>
+          <div v-if="recentUrlItems.length > 0" class="section-block recent-section">
+            <div class="section-title">
+              <Clock :size="13" /> 最近打开的地址
+              <span class="section-count">{{ recentUrlItems.length }}</span>
+            </div>
             <div class="recent-list">
               <button
-                v-for="u in recentUrls"
-                :key="u"
+                v-for="item in recentUrlItems"
+                :key="item.url"
                 type="button"
                 class="recent-item"
+                :title="item.url"
                 :disabled="loading"
-                @click="fetchRemoteFile(u)"
+                @click="fetchRemoteFile(item.url)"
               >
-                {{ u }}
+                <span class="recent-host">{{ item.host }}</span>
+                <span v-if="item.path" class="recent-path">{{ item.path }}</span>
               </button>
             </div>
           </div>
@@ -292,6 +316,9 @@ function submitPaste() {
 .modal-card {
   width: 100%;
   max-width: 560px;
+  max-height: calc(100vh - 40px);
+  display: flex;
+  flex-direction: column;
   background: var(--surface);
   border-radius: 14px;
   border: 1px solid var(--border);
@@ -356,6 +383,7 @@ function submitPaste() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow-y: auto;
 }
 
 .field-label {
@@ -449,6 +477,22 @@ function submitPaste() {
   color: var(--text-muted);
 }
 
+.section-count {
+  margin-left: 2px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.recent-section {
+  margin-top: 6px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-light);
+}
+
 .preset-list {
   display: flex;
   flex-direction: column;
@@ -490,26 +534,53 @@ function submitPaste() {
 .recent-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .recent-item {
-  padding: 6px 10px;
-  border: 1px solid var(--border-light);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
   text-align: left;
   cursor: pointer;
+}
+
+.recent-item:hover:not(:disabled) {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.recent-host {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
 }
 
-.recent-item:hover {
-  border-color: var(--primary);
+.recent-path {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.recent-item:hover:not(:disabled) .recent-host {
   color: var(--primary);
 }
 
