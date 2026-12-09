@@ -64,18 +64,36 @@ const BADGE_FONT =
   "600 11.5px 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
 const HEADER_FONT =
   "600 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif"
+const PREVIEW_FONT =
+  "400 11.5px 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
 
-let textMeasureCanvas: HTMLCanvasElement | null = null
+const TEXT_WIDTH_CACHE_KEY = '__configTableTextWidthCache'
+const TEXT_WIDTH_CANVAS_KEY = '__configTableTextWidthCanvas'
 
 function measureTextWidth(text: string, font: string): number {
   if (!text) return 0
-  if (!textMeasureCanvas && typeof document !== 'undefined') {
-    textMeasureCanvas = document.createElement('canvas')
+  const host = globalThis as Record<string, unknown>
+  let cache = host[TEXT_WIDTH_CACHE_KEY] as Map<string, number> | undefined
+  if (!cache) {
+    cache = new Map()
+    host[TEXT_WIDTH_CACHE_KEY] = cache
   }
-  const ctx = textMeasureCanvas?.getContext('2d')
+  const cacheKey = `${font}\0${text}`
+  const cached = cache.get(cacheKey)
+  if (cached !== undefined) return cached
+
+  let canvas = host[TEXT_WIDTH_CANVAS_KEY] as HTMLCanvasElement | null | undefined
+  if (!canvas && typeof document !== 'undefined') {
+    canvas = document.createElement('canvas')
+    host[TEXT_WIDTH_CANVAS_KEY] = canvas
+  }
+  const ctx = canvas?.getContext('2d')
   if (!ctx) return text.length * 8
   ctx.font = font
-  return ctx.measureText(text).width
+  const width = ctx.measureText(text).width
+  if (cache.size > 4000) cache.clear()
+  cache.set(cacheKey, width)
+  return width
 }
 
 interface PanelLayout {
@@ -461,159 +479,54 @@ watch(
 )
 
 const PARENT_LAYOUT_KEY = 'rt-parent-layout-notify'
+const NESTED_WIDTH_KEY = 'rt-nested-width'
+const PANEL_CHROME = 26
+const SUB_PANEL_INSET = 56
+
+type NestedWidthReporter = (pathKey: string, width: number) => void
+
 const notifyParentLayoutChange = inject<(() => void) | null>(PARENT_LAYOUT_KEY, null)
+const reportNestedWidth = inject<NestedWidthReporter | null>(NESTED_WIDTH_KEY, null)
+const nestedOuterWidths = reactive<Record<string, number>>({})
+
+function acceptNestedWidth(pathKey: string, width: number) {
+  if (!(width > 0)) {
+    if (pathKey in nestedOuterWidths) {
+      delete nestedOuterWidths[pathKey]
+      schedulePanelLayoutUpdate()
+    }
+    return
+  }
+  const next = Math.round(width)
+  if (nestedOuterWidths[pathKey] === next) return
+  nestedOuterWidths[pathKey] = next
+  schedulePanelLayoutUpdate()
+}
+
+provide(NESTED_WIDTH_KEY, acceptNestedWidth)
 
 const wrapperRef = ref<HTMLElement | null>(null)
 const tableScrollRef = ref<HTMLElement | null>(null)
 let scrollResizeObserver: ResizeObserver | null = null
 let layoutRafId: number | null = null
 
-function getElementFont(el: HTMLElement): string {
-  const cs = window.getComputedStyle(el)
-  if (cs.font && cs.font.trim()) return cs.font
-  return `${cs.fontWeight || '400'} ${cs.fontSize || '12.5px'} ${cs.fontFamily || 'monospace'}`
+function nestedPathKey(expandId: string): string {
+  if (expandId.startsWith('cell:')) {
+    const body = expandId.slice(5)
+    const sep = body.indexOf('::')
+    const rowIdx = Number(body.slice(0, sep))
+    const col = body.slice(sep + 2)
+    return formatPath([...props.path, rowIdx, col])
+  }
+  const raw = expandId.slice(4)
+  if (mode.value === 'object') return formatPath([...props.path, raw])
+  return formatPath([...props.path, Number(raw)])
 }
 
-function parsePxWidth(val: string | undefined): number {
-  if (!val) return 0
-  const n = parseFloat(val)
-  return Number.isFinite(n) ? n : 0
-}
-
-function measureValueCellWidth(cell: HTMLElement): number {
-  const input = cell.querySelector<HTMLInputElement>('input.cell-input')
-  if (input) {
-    const text = input.value || ''
-    if (!text) return 64
-    const extra = input.type === 'number' ? 56 : 42
-    return measureTextWidth(text, getElementFont(input)) + extra
-  }
-  const trigger = cell.querySelector<HTMLElement>('button.collapse-trigger')
-  if (trigger) {
-    const badge = trigger.querySelector<HTMLElement>('.summary-badge')
-    const preview = trigger.querySelector<HTMLElement>('.summary-preview')
-    const isCompact = trigger.classList.contains('compact')
-    const badgeW = badge ? measureTextWidth(badge.textContent || '', getElementFont(badge)) : 0
-    const previewW = preview
-      ? Math.min(420, measureTextWidth(preview.textContent || '', getElementFont(preview)))
-      : 0
-    const triggerChrome = isCompact ? 42 : preview ? 74 : 56
-    return badgeW + previewW + triggerChrome + 26
-  }
-  if (cell.querySelector('label.bool-toggle')) {
-    return 96
-  }
-  return 0
-}
-
-function measureTableRequiredWidth(childTable: HTMLElement): number {
-  const isChild2D = childTable.classList.contains('rt-table-2d')
-  const headerCells = Array.from(
-    childTable.querySelectorAll<HTMLElement>(':scope > thead > tr > th'),
-  )
-  const bodyRows = Array.from(
-    childTable.querySelectorAll<HTMLElement>(':scope > tbody > tr.rt-row'),
-  )
-
-  if (isChild2D) {
-    let totalWidth = 0
-    headerCells.forEach((th, colIdx) => {
-      const explicitW = parsePxWidth(th.style.width)
-      if (explicitW > 0) {
-        totalWidth += explicitW
-        return
-      }
-      if (th.classList.contains('col-idx')) {
-        totalWidth += 60
-        return
-      }
-      if (th.classList.contains('col-act')) {
-        totalWidth += 116
-        return
-      }
-      const labelEl = th.querySelector<HTMLElement>('.th-col-label')
-      const headerTextW = labelEl
-        ? measureTextWidth(labelEl.textContent || '', getElementFont(labelEl)) + 56
-        : 140
-      let maxCellW = 0
-      for (const row of bodyRows) {
-        const cell = row.children[colIdx] as HTMLElement | undefined
-        if (cell) {
-          const w = measureValueCellWidth(cell)
-          if (w > maxCellW) maxCellW = w
-        }
-      }
-      totalWidth += Math.max(140, headerTextW, maxCellW)
-    })
-    return Math.ceil(totalWidth)
-  }
-
-  let otherColsWidth = 0
-  let explicitValWidth = 0
-  for (const th of headerCells) {
-    const explicitW = parsePxWidth(th.style.width)
-    if (th.classList.contains('col-val')) {
-      explicitValWidth = explicitW
-      continue
-    }
-    if (explicitW > 0) {
-      otherColsWidth += explicitW
-    } else if (th.classList.contains('col-key')) {
-      otherColsWidth += 180
-    } else if (th.classList.contains('col-idx')) {
-      otherColsWidth += 60
-    } else if (th.classList.contains('col-type')) {
-      otherColsWidth += 104
-    } else if (th.classList.contains('col-act')) {
-      otherColsWidth += 116
-    }
-  }
-
-  let maxValWidth = 0
-  const valCells = childTable.querySelectorAll<HTMLElement>(
-    ':scope > tbody > tr.rt-row > td.col-val',
-  )
-  for (const valCell of Array.from(valCells)) {
-    const w = measureValueCellWidth(valCell)
-    if (w > maxValWidth) maxValWidth = w
-  }
-
-  const valColWidth = explicitValWidth > 0 ? explicitValWidth : Math.max(180, maxValWidth)
-  return Math.ceil(otherColsWidth + valColWidth)
-}
-
-function measurePanelRequiredWidth(panel: HTMLElement, panelDepth: number): number {
-  const childTable = panel.querySelector<HTMLElement>(
-    ':scope > .nested-body > .rt-wrapper > .rt-table-scroll > .rt-table',
-  )
-  const isChild2D = !!childTable?.classList.contains('rt-table-2d')
-  const defaultWidth = isChild2D
-    ? panelDepth === 0
-      ? 480
-      : 400
-    : panelDepth === 0
-      ? 420
-      : 360
-
-  if (!childTable) return defaultWidth
-
-  // Panel chrome: .nested-panel borders (4px) + .nested-body padding (16px) + .rt-wrapper border (2px) + buffer (4px)
-  const panelChrome = 26
-  const ownTableWidth = measureTableRequiredWidth(childTable) + panelChrome
-
-  // Sub-panel inset: panel chrome + expanded-cell horizontal padding + a few pixels so the child card fits without a horizontal scrollbar
-  const subPanelInset = 56
-  let maxSubPanelWidth = 0
-  const subPanels = childTable.querySelectorAll<HTMLElement>(
-    ':scope > tbody > tr.rt-expanded-row > td.rt-expanded-cell > .nested-panel',
-  )
-  for (const subPanel of Array.from(subPanels)) {
-    const styledWidth = parsePxWidth(subPanel.style.width)
-    const subReq = Math.max(measurePanelRequiredWidth(subPanel, panelDepth + 1), styledWidth) + subPanelInset
-    if (subReq > maxSubPanelWidth) maxSubPanelWidth = subReq
-  }
-
-  return Math.max(defaultWidth, ownTableWidth, Math.ceil(maxSubPanelWidth))
+function fallbackPanelWidth(expandId: string): number {
+  const is2d = expandId.startsWith('cell:')
+  if (props.depth === 0) return is2d ? 480 : 420
+  return is2d ? 400 : 360
 }
 
 function updateNestedPanelLayouts() {
@@ -628,25 +541,28 @@ function updateNestedPanelLayouts() {
 
   const scrollRect = scrollEl.getBoundingClientRect()
   const edgePad = props.depth > 0 ? 10 : 12
+  const padX = props.depth > 0 ? 10 : 12
+  const triggers = new Map<string, HTMLElement>()
+  for (const trigger of root.querySelectorAll<HTMLElement>(
+    `.collapse-trigger[data-rt-owner="${instanceId}"]`,
+  )) {
+    const triggerId = trigger.dataset.triggerId
+    if (triggerId) triggers.set(triggerId, trigger)
+  }
 
   for (const panel of Array.from(panels)) {
     const expandId = panel.dataset.expandId
     if (!expandId) continue
 
     const cell = panel.closest<HTMLElement>('.rt-expanded-cell')
-    const trigger = root.querySelector<HTMLElement>(
-      `.collapse-trigger[data-rt-owner="${instanceId}"][data-trigger-id="${CSS.escape(expandId)}"]`,
-    )
+    const trigger = triggers.get(expandId)
     if (!cell || !trigger) continue
 
-    const cellStyle = window.getComputedStyle(cell)
-    const padLeft = parseFloat(cellStyle.paddingLeft) || 0
-    const padRight = parseFloat(cellStyle.paddingRight) || 0
     const cellRect = cell.getBoundingClientRect()
     const triggerRect = trigger.getBoundingClientRect()
 
-    const contentOriginX = cellRect.left + padLeft
-    const cellContentWidth = Math.max(0, cellRect.width - padLeft - padRight)
+    const contentOriginX = cellRect.left + padX
+    const cellContentWidth = Math.max(0, cellRect.width - padX * 2)
 
     const visLeft = Math.max(0, scrollRect.left - contentOriginX + edgePad)
     const visRight = Math.max(visLeft, scrollRect.right - contentOriginX - edgePad)
@@ -655,17 +571,8 @@ function updateNestedPanelLayouts() {
     const anchorLeft = Math.max(0, triggerRect.left - contentOriginX)
     const anchorCenter = anchorLeft + triggerRect.width / 2
 
-    const requiredWidth = measurePanelRequiredWidth(panel, props.depth)
-    let panelWidth = Math.round(Math.max(260, requiredWidth))
-    const innerScroll = panel.querySelector<HTMLElement>(
-      ':scope > .nested-body > .rt-wrapper > .rt-table-scroll',
-    )
-    if (innerScroll) {
-      const extra = Math.ceil(innerScroll.scrollWidth - innerScroll.clientWidth)
-      if (extra > 1) {
-        panelWidth = Math.max(panelWidth, Math.ceil(panel.getBoundingClientRect().width + extra))
-      }
-    }
+    const reported = nestedOuterWidths[nestedPathKey(expandId)]
+    const panelWidth = reported > 0 ? reported : fallbackPanelWidth(expandId)
 
     const idealLeft = anchorCenter - panelWidth / 2
     let panelLeft = 0
@@ -751,7 +658,7 @@ watch(
         .join('|'),
   ],
   () => {
-    triggerLayoutSync()
+    schedulePanelLayoutUpdate()
   },
 )
 
@@ -799,6 +706,93 @@ function getExpandedColsForRow(rowIdx: number, row: Record<string, unknown>): st
     (col) => expandedCells[`${rowIdx}::${col}`] && isContainer(row[col]),
   )
 }
+
+function measureDisplayWidth(value: unknown): number {
+  if (isContainer(value)) {
+    const summary = getContainerSummary(value as Record<string, unknown> | unknown[])
+    const badgeW = measureTextWidth(summary.badge, BADGE_FONT)
+    const previewW = summary.preview
+      ? Math.min(420, measureTextWidth(summary.preview, PREVIEW_FONT))
+      : 0
+    const triggerChrome = summary.preview ? 74 : 56
+    return badgeW + previewW + triggerChrome + 26
+  }
+  if (typeof value === 'boolean') return 96
+  if (typeof value === 'number') return measureTextWidth(String(value), CELL_INPUT_FONT) + 56
+  if (value === null || value === undefined) return 64
+  return measureTextWidth(String(value), CELL_INPUT_FONT) + 42
+}
+
+const valueColumnWidth = computed(() => {
+  if (columnWidths.__val !== undefined) return columnWidths.__val
+  let maxW = props.depth > 0 ? 180 : 260
+  const values =
+    mode.value === 'object'
+      ? objectEntries.value.map((entry) => entry[1])
+      : mode.value === 'array'
+        ? arrayItems.value
+        : []
+  for (const value of values) {
+    const width = measureDisplayWidth(value)
+    if (width > maxW) maxW = width
+  }
+  return Math.ceil(maxW)
+})
+
+const tableContentWidth = computed(() => {
+  let total = 0
+  for (const key of activeColumnKeys.value) {
+    total +=
+      key === '__val' && columnWidths.__val === undefined
+        ? valueColumnWidth.value
+        : getEffectiveColWidth(key)
+  }
+  return Math.ceil(total)
+})
+
+const panelOuterWidth = computed(() => {
+  const is2d = mode.value === 'object-array'
+  const minWidth = props.depth <= 1 ? (is2d ? 480 : 420) : is2d ? 400 : 360
+  let childNeed = 0
+  if (mode.value === 'object') {
+    for (const key of Object.keys(expandedKeys)) {
+      if (!expandedKeys[key]) continue
+      const reported = nestedOuterWidths[formatPath([...props.path, key])] ?? 0
+      if (reported > childNeed) childNeed = reported
+    }
+  } else if (mode.value === 'array' && Array.isArray(props.modelValue)) {
+    props.modelValue.forEach((_, idx) => {
+      if (!expandedKeys[String(idx)]) return
+      const reported = nestedOuterWidths[formatPath([...props.path, idx])] ?? 0
+      if (reported > childNeed) childNeed = reported
+    })
+  } else if (Array.isArray(props.modelValue)) {
+    const rows = props.modelValue as Record<string, unknown>[]
+    rows.forEach((row, rowIdx) => {
+      for (const col of getExpandedColsForRow(rowIdx, row)) {
+        const reported = nestedOuterWidths[formatPath([...props.path, rowIdx, col])] ?? 0
+        if (reported > childNeed) childNeed = reported
+      }
+    })
+  }
+  const withChildren = childNeed > 0 ? childNeed + SUB_PANEL_INSET : 0
+  return Math.round(Math.max(260, minWidth, tableContentWidth.value + PANEL_CHROME, withChildren))
+})
+
+watch(
+  panelOuterWidth,
+  (width) => {
+    if (!reportNestedWidth || props.depth === 0) return
+    reportNestedWidth(formatPath(props.path), width)
+  },
+  { flush: 'post', immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (reportNestedWidth && props.depth > 0) {
+    reportNestedWidth(formatPath(props.path), 0)
+  }
+})
 
 function rowStatus(seg: PathSegment, val: unknown): 'unchanged' | 'modified' | 'added' {
   return getPathChangeStatus(props.originalRoot, val, [...props.path, seg])
