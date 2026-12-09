@@ -2652,27 +2652,71 @@ function duplicateArrayItem(idx: number) {
 }
 
 .val-with-copy {
-  position: relative;
+  display: flex;
+  align-items: center;
   width: 100%;
   min-width: 0;
 }
 
-.copy-cell-btn {
-  position: absolute;
-  right: 2px;
-  top: 50%;
-  z-index: 1;
-  width: 24px;
-  height: 24px;
-  transform: translateY(-50%);
-  opacity: 0;
-  background: var(--surface);
-  border: 1px solid var(--border);
+.val-with-copy > .cell-input,
+.val-with-copy > .collapse-trigger,
+.val-with-copy > .bool-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
-.val-with-copy:hover .copy-cell-btn,
-.copy-cell-btn:focus-visible {
+.val-with-copy > .collapse-trigger {
+  overflow: hidden;
+}
+
+.val-with-copy > .collapse-trigger .summary-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+
+.val-with-copy > .cell-input {
+  text-overflow: ellipsis;
+}
+
+.val-with-copy > .copy-cell-btn {
+  position: static;
+  flex: 0 0 0px;
+  width: 0;
+  height: 24px;
+  margin-left: 0;
+  padding: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-muted);
+  box-shadow: none;
+  transition: flex-basis 0.15s ease, width 0.15s ease, margin 0.15s ease, opacity 0.15s ease,
+    border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.rt-row:hover .val-with-copy > .copy-cell-btn,
+.val-with-copy:focus-within > .copy-cell-btn {
+  flex-basis: 24px;
+  width: 24px;
+  height: 24px;
+  margin-left: 6px;
   opacity: 1;
+  pointer-events: auto;
+  border-color: var(--border);
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.val-with-copy > .copy-cell-btn:hover,
+.val-with-copy > .copy-cell-btn:focus-visible {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 
 .key-cell {
