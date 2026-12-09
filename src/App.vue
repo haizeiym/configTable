@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
 import {
   Table2,
   FileCode2,
@@ -31,6 +31,7 @@ import {
   serializeConfig,
 } from './utils/parser'
 import { computeStructuralDiff, revertPathChange } from './utils/diff'
+import { APP_TOAST_KEY, copyText } from './utils/clipboard'
 
 interface FilePickerAcceptType {
   description?: string
@@ -221,6 +222,8 @@ function showToast(msg: string) {
     toastMessage.value = null
   }, 2400)
 }
+
+provide(APP_TOAST_KEY, showToast)
 
 function loadContent(
   content: string,
@@ -565,10 +568,11 @@ onBeforeUnmount(() => {
 
 async function copyContent() {
   try {
-    await navigator.clipboard.writeText(rawText.value)
-    showToast(`已复制 ${format.value.toUpperCase()} 内容到剪贴板`)
-  } catch {
-    showToast('复制失败，请手动复制源码')
+    await copyText(rawText.value)
+    showToast(`已复制完整 ${format.value.toUpperCase()} 源码`)
+  } catch (error) {
+    console.error('复制源码失败', error)
+    showToast('复制失败，请检查剪贴板权限')
   }
 }
 
@@ -688,7 +692,7 @@ function downloadFile() {
         >
           <Save :size="15" /> {{ isSaving ? '保存中...' : '保存' }}
         </button>
-        <button type="button" class="btn" title="复制源码" @click="copyContent">
+        <button type="button" class="btn" title="复制当前格式的完整源码（含全部嵌套内容）" @click="copyContent">
           <Copy :size="15" /> 复制
         </button>
         <button type="button" class="btn" title="导出文件" @click="downloadFile">

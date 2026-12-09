@@ -17,6 +17,8 @@ import {
   EyeOff,
   Check,
   X,
+  Copy,
+  CopyPlus,
 } from 'lucide-vue-next'
 import type { ExpandSignal, PathSegment, ValueType } from '../types/config'
 import {
@@ -29,6 +31,7 @@ import {
   isPlainObject,
 } from '../utils/parser'
 import { formatPath, getPathChangeStatus } from '../utils/diff'
+import { APP_TOAST_KEY, copyText, formatCopyText } from '../utils/clipboard'
 
 defineOptions({ name: 'RecursiveTable' })
 
@@ -178,7 +181,7 @@ function getDefaultColWidth(colKey: string): number {
   if (colKey === '__type') return 104
   if (colKey === '__idx') return 60
   if (colKey === '__val') return 260
-  if (colKey === '__act') return 64
+  if (colKey === '__act') return 116
   return 140
 }
 
@@ -478,14 +481,14 @@ function parsePxWidth(val: string | undefined): number {
 }
 
 function measureValueCellWidth(cell: HTMLElement): number {
-  const input = cell.querySelector<HTMLInputElement>(':scope > input.cell-input')
+  const input = cell.querySelector<HTMLInputElement>('input.cell-input')
   if (input) {
     const text = input.value || ''
     if (!text) return 64
     const extra = input.type === 'number' ? 56 : 42
     return measureTextWidth(text, getElementFont(input)) + extra
   }
-  const trigger = cell.querySelector<HTMLElement>(':scope > button.collapse-trigger')
+  const trigger = cell.querySelector<HTMLElement>('button.collapse-trigger')
   if (trigger) {
     const badge = trigger.querySelector<HTMLElement>('.summary-badge')
     const preview = trigger.querySelector<HTMLElement>('.summary-preview')
@@ -497,7 +500,7 @@ function measureValueCellWidth(cell: HTMLElement): number {
     const triggerChrome = isCompact ? 42 : preview ? 74 : 56
     return badgeW + previewW + triggerChrome + 26
   }
-  if (cell.querySelector(':scope > label.bool-toggle')) {
+  if (cell.querySelector('label.bool-toggle')) {
     return 96
   }
   return 0
@@ -525,7 +528,7 @@ function measureTableRequiredWidth(childTable: HTMLElement): number {
         return
       }
       if (th.classList.contains('col-act')) {
-        totalWidth += 64
+        totalWidth += 116
         return
       }
       const labelEl = th.querySelector<HTMLElement>('.th-col-label')
@@ -562,7 +565,7 @@ function measureTableRequiredWidth(childTable: HTMLElement): number {
     } else if (th.classList.contains('col-type')) {
       otherColsWidth += 104
     } else if (th.classList.contains('col-act')) {
-      otherColsWidth += 64
+      otherColsWidth += 116
     }
   }
 
@@ -1122,6 +1125,82 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   if (raw === '') return
   updater(raw)
 }
+
+const notify = inject<((message: string) => void) | null>(APP_TOAST_KEY, null)
+
+async function copyValue(value: unknown, successMessage: string) {
+  try {
+    await copyText(formatCopyText(value))
+    notify?.(successMessage)
+  } catch (error) {
+    console.error('复制数据失败', error)
+    notify?.('复制失败，请检查剪贴板权限')
+  }
+}
+
+function copyCellValue(value: unknown) {
+  void copyValue(value, '已复制该值的全部内容')
+}
+
+function copyObjectField(key: string, value: unknown) {
+  void copyValue({ [key]: value }, '已复制该字段的全部内容')
+}
+
+function copyRowValue(value: unknown) {
+  void copyValue(value, '已复制该行的全部内容')
+}
+
+function copyCurrentTable() {
+  void copyValue(props.modelValue, '已复制当前表格的全部数据')
+}
+
+function nextCopyKey(sourceKey: string, data: Record<string, unknown>): string {
+  const base = `${sourceKey}_copy`
+  if (!Object.prototype.hasOwnProperty.call(data, base)) return base
+  let index = 2
+  while (Object.prototype.hasOwnProperty.call(data, `${base}${index}`)) index += 1
+  return `${base}${index}`
+}
+
+function scrollLastRowIntoView() {
+  void nextTick(() => {
+    const rows = tableScrollRef.value?.querySelectorAll<HTMLElement>(
+      ':scope > .rt-table > tbody > tr.rt-row',
+    )
+    rows?.[rows.length - 1]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  })
+}
+
+function duplicateObjectField(key: string) {
+  if (!isPlainObject(props.modelValue) || !Object.prototype.hasOwnProperty.call(props.modelValue, key)) {
+    return
+  }
+  try {
+    const next = deepClone(props.modelValue)
+    const newKey = nextCopyKey(key, next)
+    next[newKey] = deepClone(props.modelValue[key])
+    emit('update:modelValue', next)
+    notify?.(`已复制并追加到末尾：${newKey}`)
+    scrollLastRowIntoView()
+  } catch (error) {
+    console.error('复制并追加字段失败', error)
+    notify?.('复制并追加失败')
+  }
+}
+
+function duplicateArrayItem(idx: number) {
+  if (!Array.isArray(props.modelValue) || idx < 0 || idx >= props.modelValue.length) return
+  try {
+    const next = deepClone(props.modelValue)
+    next.push(deepClone(props.modelValue[idx]))
+    emit('update:modelValue', next)
+    notify?.('已复制并追加到末尾')
+    scrollLastRowIntoView()
+  } catch (error) {
+    console.error('复制并追加数据失败', error)
+    notify?.('复制并追加失败')
+  }
+}
 </script>
 
 <template>
@@ -1325,6 +1404,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   </select>
                 </td>
                 <td class="col-val" :style="getColStyle('__val')">
+                  <div class="val-with-copy">
                   <!-- Nested Container: Collapsed by default, click to expand -->
                   <template v-if="isContainer(val)">
                     <button
@@ -1398,16 +1478,43 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       @input="updateObjectValue(key, ($event.target as HTMLInputElement).value)"
                     />
                   </template>
+                    <button
+                      type="button"
+                      class="icon-btn copy-cell-btn"
+                      title="复制该值的全部内容"
+                      @click="copyCellValue(val)"
+                    >
+                      <Copy :size="13" />
+                    </button>
+                  </div>
                 </td>
                 <td class="col-act" :style="getColStyle('__act')">
-                  <button
-                    type="button"
-                    class="icon-btn danger"
-                    title="删除字段"
-                    @click="deleteObjectKey(key)"
-                  >
-                    <Trash2 :size="14" />
-                  </button>
+                  <div class="act-btns">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="复制该字段全部内容（含嵌套数据）"
+                      @click="copyObjectField(key, val)"
+                    >
+                      <Copy :size="14" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="复制该字段全部内容并追加到末尾"
+                      @click="duplicateObjectField(key)"
+                    >
+                      <CopyPlus :size="14" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn danger"
+                      title="删除字段"
+                      @click="deleteObjectKey(key)"
+                    >
+                      <Trash2 :size="14" />
+                    </button>
+                  </div>
                 </td>
               </tr>
               <!-- Expanded Nested Sub-Table -->
@@ -1454,7 +1561,15 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
           </tbody>
         </table>
       </div>
-      <div class="rt-footer">
+      <div class="rt-footer rt-footer-flex">
+        <button
+          type="button"
+          class="add-btn"
+          title="复制当前表格全部数据（含隐藏字段与嵌套内容）"
+          @click="copyCurrentTable"
+        >
+          <Copy :size="14" /> 复制数据
+        </button>
         <button v-if="!addingField" type="button" class="add-btn" @click="openAddField">
           <Plus :size="14" /> 添加字段
         </button>
@@ -1576,6 +1691,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   :style="getColStyle(`col:${col}`)"
                   :class="`cell-status-${cellStatus(rowIdx, col, row[col])}`"
                 >
+                  <div class="val-with-copy">
                   <!-- Nested Container in 2D Cell -->
                   <template v-if="isContainer(row[col])">
                     <button
@@ -1649,16 +1765,43 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       @input="updateCell(rowIdx, col, ($event.target as HTMLInputElement).value)"
                     />
                   </template>
+                    <button
+                      type="button"
+                      class="icon-btn copy-cell-btn"
+                      title="复制该值的全部内容（含嵌套数据）"
+                      @click="copyCellValue(row[col])"
+                    >
+                      <Copy :size="13" />
+                    </button>
+                  </div>
                 </td>
                 <td class="col-act" :style="getColStyle('__act')">
-                  <button
-                    type="button"
-                    class="icon-btn danger"
-                    title="删除行"
-                    @click="deleteArrayRow(rowIdx)"
-                  >
-                    <Trash2 :size="14" />
-                  </button>
+                  <div class="act-btns">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="复制该行全部内容（含隐藏列与嵌套数据）"
+                      @click="copyRowValue(row)"
+                    >
+                      <Copy :size="14" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="复制该行全部内容并追加到末尾"
+                      @click="duplicateArrayItem(rowIdx)"
+                    >
+                      <CopyPlus :size="14" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn danger"
+                      title="删除行"
+                      @click="deleteArrayRow(rowIdx)"
+                    >
+                      <Trash2 :size="14" />
+                    </button>
+                  </div>
                 </td>
               </tr>
 
@@ -1719,6 +1862,14 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
         </table>
       </div>
       <div class="rt-footer rt-footer-flex">
+        <button
+          type="button"
+          class="add-btn"
+          title="复制当前表格全部数据（含隐藏列与嵌套内容）"
+          @click="copyCurrentTable"
+        >
+          <Copy :size="14" /> 复制数据
+        </button>
         <button type="button" class="add-btn" @click="addObjectArrayRow">
           <Plus :size="14" /> 添加行
         </button>
@@ -1819,6 +1970,7 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                   </select>
                 </td>
                 <td class="col-val" :style="getColStyle('__val')">
+                  <div class="val-with-copy">
                   <template v-if="isContainer(item)">
                     <button
                       type="button"
@@ -1885,16 +2037,43 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
                       @input="updateArrayItem(idx, ($event.target as HTMLInputElement).value)"
                     />
                   </template>
+                    <button
+                      type="button"
+                      class="icon-btn copy-cell-btn"
+                      title="复制该值的全部内容"
+                      @click="copyCellValue(item)"
+                    >
+                      <Copy :size="13" />
+                    </button>
+                  </div>
                 </td>
                 <td class="col-act" :style="getColStyle('__act')">
-                  <button
-                    type="button"
-                    class="icon-btn danger"
-                    title="删除元素"
-                    @click="deleteArrayRow(idx)"
-                  >
-                    <Trash2 :size="14" />
-                  </button>
+                  <div class="act-btns">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="复制该元素的全部内容（含嵌套数据）"
+                      @click="copyRowValue(item)"
+                    >
+                      <Copy :size="14" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="复制该元素的全部内容并追加到末尾"
+                      @click="duplicateArrayItem(idx)"
+                    >
+                      <CopyPlus :size="14" />
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn danger"
+                      title="删除元素"
+                      @click="deleteArrayRow(idx)"
+                    >
+                      <Trash2 :size="14" />
+                    </button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="isContainer(item) && expandedKeys[String(idx)]" class="rt-expanded-row">
@@ -1940,7 +2119,15 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
           </tbody>
         </table>
       </div>
-      <div class="rt-footer">
+      <div class="rt-footer rt-footer-flex">
+        <button
+          type="button"
+          class="add-btn"
+          title="复制当前表格全部数据（含嵌套内容）"
+          @click="copyCurrentTable"
+        >
+          <Copy :size="14" /> 复制数据
+        </button>
         <button v-if="!addingArrayItem" type="button" class="add-btn" @click="openAddArrayItem">
           <Plus :size="14" /> 添加元素
         </button>
@@ -2451,8 +2638,41 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
 }
 
 .col-act {
-  width: 64px;
+  width: 116px;
+  min-width: 116px;
   text-align: center;
+  white-space: nowrap;
+}
+
+.act-btns {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.val-with-copy {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.copy-cell-btn {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  transform: translateY(-50%);
+  opacity: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.val-with-copy:hover .copy-cell-btn,
+.copy-cell-btn:focus-visible {
+  opacity: 1;
 }
 
 .key-cell {
@@ -3005,6 +3225,11 @@ function commitNullEdit(raw: string, updater: (val: string) => void) {
   color: var(--text-muted);
   cursor: pointer;
   transition: all 0.15s;
+}
+
+.icon-btn:hover {
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 
 .icon-btn.danger:hover {
