@@ -510,17 +510,33 @@ const tableScrollRef = ref<HTMLElement | null>(null)
 let scrollResizeObserver: ResizeObserver | null = null
 let layoutRafId: number | null = null
 
-function nestedPathKey(expandId: string): string {
+function segmentsForExpand(expandId: string): PathSegment[] {
   if (expandId.startsWith('cell:')) {
     const body = expandId.slice(5)
     const sep = body.indexOf('::')
-    const rowIdx = Number(body.slice(0, sep))
-    const col = body.slice(sep + 2)
-    return formatPath([...props.path, rowIdx, col])
+    return [...props.path, Number(body.slice(0, sep)), body.slice(sep + 2)]
   }
   const raw = expandId.slice(4)
-  if (mode.value === 'object') return formatPath([...props.path, raw])
-  return formatPath([...props.path, Number(raw)])
+  if (mode.value === 'object') return [...props.path, raw]
+  return [...props.path, Number(raw)]
+}
+
+function nestedFieldLabel(segment: PathSegment): string {
+  return typeof segment === 'number' ? `[${segment}]` : String(segment)
+}
+
+function nestedHeaderText(segments: PathSegment[]): string {
+  if (props.depth === 0) return formatPath(segments)
+  const last = segments[segments.length - 1]
+  return last === undefined ? '' : nestedFieldLabel(last)
+}
+
+const PATH_TAG_FONT =
+  "600 12.5px 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace"
+
+function nestedHeaderMinWidth(segments: PathSegment[]): number {
+  const text = measureTextWidth(nestedHeaderText(segments), PATH_TAG_FONT)
+  return Math.ceil(text + 232)
 }
 
 function fallbackPanelWidth(expandId: string): number {
@@ -571,8 +587,12 @@ function updateNestedPanelLayouts() {
     const anchorLeft = Math.max(0, triggerRect.left - contentOriginX)
     const anchorCenter = anchorLeft + triggerRect.width / 2
 
-    const reported = nestedOuterWidths[nestedPathKey(expandId)]
-    const panelWidth = reported > 0 ? reported : fallbackPanelWidth(expandId)
+    const segments = segmentsForExpand(expandId)
+    const reported = nestedOuterWidths[formatPath(segments)]
+    const panelWidth = Math.max(
+      reported > 0 ? reported : fallbackPanelWidth(expandId),
+      nestedHeaderMinWidth(segments),
+    )
 
     const idealLeft = anchorCenter - panelWidth / 2
     let panelLeft = 0
@@ -750,6 +770,11 @@ const tableContentWidth = computed(() => {
   return Math.ceil(total)
 })
 
+function expandedPanelWidth(segments: PathSegment[]): number {
+  const reported = nestedOuterWidths[formatPath(segments)] ?? 0
+  return Math.max(reported, nestedHeaderMinWidth(segments))
+}
+
 const panelOuterWidth = computed(() => {
   const is2d = mode.value === 'object-array'
   const minWidth = props.depth <= 1 ? (is2d ? 480 : 420) : is2d ? 400 : 360
@@ -757,21 +782,21 @@ const panelOuterWidth = computed(() => {
   if (mode.value === 'object') {
     for (const key of Object.keys(expandedKeys)) {
       if (!expandedKeys[key]) continue
-      const reported = nestedOuterWidths[formatPath([...props.path, key])] ?? 0
-      if (reported > childNeed) childNeed = reported
+      const width = expandedPanelWidth([...props.path, key])
+      if (width > childNeed) childNeed = width
     }
   } else if (mode.value === 'array' && Array.isArray(props.modelValue)) {
     props.modelValue.forEach((_, idx) => {
       if (!expandedKeys[String(idx)]) return
-      const reported = nestedOuterWidths[formatPath([...props.path, idx])] ?? 0
-      if (reported > childNeed) childNeed = reported
+      const width = expandedPanelWidth([...props.path, idx])
+      if (width > childNeed) childNeed = width
     })
   } else if (Array.isArray(props.modelValue)) {
     const rows = props.modelValue as Record<string, unknown>[]
     rows.forEach((row, rowIdx) => {
       for (const col of getExpandedColsForRow(rowIdx, row)) {
-        const reported = nestedOuterWidths[formatPath([...props.path, rowIdx, col])] ?? 0
-        if (reported > childNeed) childNeed = reported
+        const width = expandedPanelWidth([...props.path, rowIdx, col])
+        if (width > childNeed) childNeed = width
       }
     })
   }
@@ -1515,13 +1540,10 @@ function duplicateArrayItem(idx: number) {
                     :data-expand-id="`key:${key}`"
                     :style="getNestedPanelStyle(`key:${key}`)"
                   >
-                    <div class="nested-header">
+                    <div class="nested-header" :class="{ 'is-inner': depth > 0 }">
                       <span class="nested-depth-dot" />
                       <span class="nested-path-tag" :title="formatPath([...path, key])">
-                        {{ formatPath([...path, key]) }}
-                      </span>
-                      <span class="nested-kind-label">
-                        {{ isObjectArray(val) ? '对象数组表格' : Array.isArray(val) ? '数组' : '嵌套对象' }}
+                        {{ nestedHeaderText([...path, key]) }}
                       </span>
                       <span class="nested-count-pill">{{ getContainerSummary(val).badge }}</span>
                       <button
@@ -1789,19 +1811,10 @@ function duplicateArrayItem(idx: number) {
                     :data-expand-id="`cell:${rowIdx}::${expCol}`"
                     :style="getNestedPanelStyle(`cell:${rowIdx}::${expCol}`)"
                   >
-                    <div class="nested-header">
+                    <div class="nested-header" :class="{ 'is-inner': depth > 0 }">
                       <span class="nested-depth-dot" />
                       <span class="nested-path-tag" :title="formatPath([...path, rowIdx, expCol])">
-                        {{ formatPath([...path, rowIdx, expCol]) }}
-                      </span>
-                      <span class="nested-kind-label">
-                        {{
-                          isObjectArray(row[expCol])
-                            ? '对象数组表格'
-                            : Array.isArray(row[expCol])
-                              ? '数组'
-                              : '嵌套对象'
-                        }}
+                        {{ nestedHeaderText([...path, rowIdx, expCol]) }}
                       </span>
                       <span class="nested-count-pill">
                         {{ getContainerSummary(row[expCol] as Record<string, unknown> | unknown[]).badge }}
@@ -2037,13 +2050,10 @@ function duplicateArrayItem(idx: number) {
                     :data-expand-id="`key:${idx}`"
                     :style="getNestedPanelStyle(`key:${idx}`)"
                   >
-                    <div class="nested-header">
+                    <div class="nested-header" :class="{ 'is-inner': depth > 0 }">
                       <span class="nested-depth-dot" />
                       <span class="nested-path-tag" :title="formatPath([...path, idx])">
-                        {{ formatPath([...path, idx]) }}
-                      </span>
-                      <span class="nested-kind-label">
-                        {{ Array.isArray(item) ? '嵌套数组' : '嵌套对象' }}
+                        {{ nestedHeaderText([...path, idx]) }}
                       </span>
                       <span class="nested-count-pill">{{ getContainerSummary(item).badge }}</span>
                       <button
@@ -2909,50 +2919,50 @@ function duplicateArrayItem(idx: number) {
   z-index: 3;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 10px;
+  min-height: 38px;
+  padding: 7px 12px 7px 10px;
   border-radius: 7px 9px 0 0;
-  background: linear-gradient(
-    180deg,
-    rgba(248, 250, 252, 0.98) 0%,
-    rgba(241, 245, 249, 0.94) 100%
-  );
-  backdrop-filter: blur(4px);
+  background:
+    linear-gradient(90deg, var(--nested-accent-soft) 0%, rgba(255, 255, 255, 0.55) 38%, transparent 68%),
+    var(--surface);
   border-bottom: 1px solid var(--border-light);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.nested-header.is-inner {
+  position: relative;
+  top: auto;
+  z-index: 1;
 }
 
 .nested-depth-dot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--nested-accent);
-  box-shadow: 0 0 0 3px var(--nested-accent-soft);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--nested-accent) 18%, white);
   flex-shrink: 0;
 }
 
 .nested-path-tag {
   display: inline-flex;
   align-items: center;
-  flex-shrink: 1;
-  min-width: 0;
-  max-width: calc(100% - 170px);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 0 0 auto;
+  max-width: none;
+  overflow: visible;
   white-space: nowrap;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
   color: var(--nested-accent-text);
-  background: var(--nested-accent-soft);
-  padding: 2px 8px;
-  border-radius: 6px;
-}
-
-.nested-kind-label {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
+  background: var(--surface);
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--nested-accent) 28%, var(--border));
+  box-shadow: 0 1px 1px rgba(15, 23, 42, 0.04);
 }
 
 .nested-count-pill {
