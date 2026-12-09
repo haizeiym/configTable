@@ -601,14 +601,15 @@ function measurePanelRequiredWidth(panel: HTMLElement, panelDepth: number): numb
   const panelChrome = 26
   const ownTableWidth = measureTableRequiredWidth(childTable) + panelChrome
 
-  // Sub-panel inset: panelChrome (26px) + .rt-expanded-cell horizontal padding (20px)
-  const subPanelInset = 46
+  // Sub-panel inset: panel chrome + expanded-cell horizontal padding + a few pixels so the child card fits without a horizontal scrollbar
+  const subPanelInset = 56
   let maxSubPanelWidth = 0
   const subPanels = childTable.querySelectorAll<HTMLElement>(
     ':scope > tbody > tr.rt-expanded-row > td.rt-expanded-cell > .nested-panel',
   )
   for (const subPanel of Array.from(subPanels)) {
-    const subReq = measurePanelRequiredWidth(subPanel, panelDepth + 1) + subPanelInset
+    const styledWidth = parsePxWidth(subPanel.style.width)
+    const subReq = Math.max(measurePanelRequiredWidth(subPanel, panelDepth + 1), styledWidth) + subPanelInset
     if (subReq > maxSubPanelWidth) maxSubPanelWidth = subReq
   }
 
@@ -645,28 +646,39 @@ function updateNestedPanelLayouts() {
     const triggerRect = trigger.getBoundingClientRect()
 
     const contentOriginX = cellRect.left + padLeft
-    const cellContentWidth = Math.max(260, cellRect.width - padLeft - padRight)
+    const cellContentWidth = Math.max(0, cellRect.width - padLeft - padRight)
 
     const visLeft = Math.max(0, scrollRect.left - contentOriginX + edgePad)
-    const visRight = Math.min(cellContentWidth, scrollRect.right - contentOriginX - edgePad)
-    const visWidth = Math.max(260, visRight - visLeft)
+    const visRight = Math.max(visLeft, scrollRect.right - contentOriginX - edgePad)
+    const visWidth = Math.max(0, visRight - visLeft)
 
     const anchorLeft = Math.max(0, triggerRect.left - contentOriginX)
     const anchorCenter = anchorLeft + triggerRect.width / 2
 
-    const isTriggerInView = anchorCenter >= visLeft - 24 && anchorCenter <= visRight + 24
-    const boundLeft = isTriggerInView ? visLeft : 0
-    const boundRight = isTriggerInView ? visRight : cellContentWidth
-    const maxAllowedWidth = Math.max(260, Math.min(visWidth, boundRight - boundLeft))
-
     const requiredWidth = measurePanelRequiredWidth(panel, props.depth)
-    const panelWidth = Math.round(
-      Math.max(Math.min(260, maxAllowedWidth), Math.min(maxAllowedWidth, requiredWidth)),
+    let panelWidth = Math.round(Math.max(260, requiredWidth))
+    const innerScroll = panel.querySelector<HTMLElement>(
+      ':scope > .nested-body > .rt-wrapper > .rt-table-scroll',
     )
+    if (innerScroll) {
+      const extra = Math.ceil(innerScroll.scrollWidth - innerScroll.clientWidth)
+      if (extra > 1) {
+        panelWidth = Math.max(panelWidth, Math.ceil(panel.getBoundingClientRect().width + extra))
+      }
+    }
 
     const idealLeft = anchorCenter - panelWidth / 2
-    const maxLeft = Math.max(boundLeft, boundRight - panelWidth)
-    const panelLeft = Math.round(Math.min(Math.max(idealLeft, boundLeft), maxLeft))
+    let panelLeft = 0
+    if (panelWidth <= cellContentWidth) {
+      let minLeft = 0
+      let maxLeft = cellContentWidth - panelWidth
+      if (panelWidth <= visWidth) {
+        minLeft = Math.min(maxLeft, Math.max(0, visLeft))
+        maxLeft = Math.max(minLeft, Math.min(maxLeft, visRight - panelWidth))
+      }
+      panelLeft = Math.min(Math.max(idealLeft, minLeft), maxLeft)
+    }
+    panelLeft = Math.round(panelLeft)
     const rawArrowX = anchorCenter - panelLeft
     const arrowX = Math.round(Math.min(Math.max(rawArrowX, 18), panelWidth - 18))
 
@@ -1138,20 +1150,12 @@ async function copyValue(value: unknown, successMessage: string) {
   }
 }
 
-function copyCellValue(value: unknown) {
-  void copyValue(value, '已复制该值的全部内容')
-}
-
 function copyObjectField(key: string, value: unknown) {
   void copyValue({ [key]: value }, '已复制该字段的全部内容')
 }
 
 function copyRowValue(value: unknown) {
   void copyValue(value, '已复制该行的全部内容')
-}
-
-function copyCurrentTable() {
-  void copyValue(props.modelValue, '已复制当前表格的全部数据')
 }
 
 function nextCopyKey(sourceKey: string, data: Record<string, unknown>): string {
@@ -1404,7 +1408,6 @@ function duplicateArrayItem(idx: number) {
                   </select>
                 </td>
                 <td class="col-val" :style="getColStyle('__val')">
-                  <div class="val-with-copy">
                   <!-- Nested Container: Collapsed by default, click to expand -->
                   <template v-if="isContainer(val)">
                     <button
@@ -1478,15 +1481,6 @@ function duplicateArrayItem(idx: number) {
                       @input="updateObjectValue(key, ($event.target as HTMLInputElement).value)"
                     />
                   </template>
-                    <button
-                      type="button"
-                      class="icon-btn copy-cell-btn"
-                      title="复制该值的全部内容"
-                      @click="copyCellValue(val)"
-                    >
-                      <Copy :size="13" />
-                    </button>
-                  </div>
                 </td>
                 <td class="col-act" :style="getColStyle('__act')">
                   <div class="act-btns">
@@ -1562,14 +1556,6 @@ function duplicateArrayItem(idx: number) {
         </table>
       </div>
       <div class="rt-footer rt-footer-flex">
-        <button
-          type="button"
-          class="add-btn"
-          title="复制当前表格全部数据（含隐藏字段与嵌套内容）"
-          @click="copyCurrentTable"
-        >
-          <Copy :size="14" /> 复制数据
-        </button>
         <button v-if="!addingField" type="button" class="add-btn" @click="openAddField">
           <Plus :size="14" /> 添加字段
         </button>
@@ -1691,7 +1677,6 @@ function duplicateArrayItem(idx: number) {
                   :style="getColStyle(`col:${col}`)"
                   :class="`cell-status-${cellStatus(rowIdx, col, row[col])}`"
                 >
-                  <div class="val-with-copy">
                   <!-- Nested Container in 2D Cell -->
                   <template v-if="isContainer(row[col])">
                     <button
@@ -1765,15 +1750,6 @@ function duplicateArrayItem(idx: number) {
                       @input="updateCell(rowIdx, col, ($event.target as HTMLInputElement).value)"
                     />
                   </template>
-                    <button
-                      type="button"
-                      class="icon-btn copy-cell-btn"
-                      title="复制该值的全部内容（含嵌套数据）"
-                      @click="copyCellValue(row[col])"
-                    >
-                      <Copy :size="13" />
-                    </button>
-                  </div>
                 </td>
                 <td class="col-act" :style="getColStyle('__act')">
                   <div class="act-btns">
@@ -1862,14 +1838,6 @@ function duplicateArrayItem(idx: number) {
         </table>
       </div>
       <div class="rt-footer rt-footer-flex">
-        <button
-          type="button"
-          class="add-btn"
-          title="复制当前表格全部数据（含隐藏列与嵌套内容）"
-          @click="copyCurrentTable"
-        >
-          <Copy :size="14" /> 复制数据
-        </button>
         <button type="button" class="add-btn" @click="addObjectArrayRow">
           <Plus :size="14" /> 添加行
         </button>
@@ -1970,7 +1938,6 @@ function duplicateArrayItem(idx: number) {
                   </select>
                 </td>
                 <td class="col-val" :style="getColStyle('__val')">
-                  <div class="val-with-copy">
                   <template v-if="isContainer(item)">
                     <button
                       type="button"
@@ -2037,15 +2004,6 @@ function duplicateArrayItem(idx: number) {
                       @input="updateArrayItem(idx, ($event.target as HTMLInputElement).value)"
                     />
                   </template>
-                    <button
-                      type="button"
-                      class="icon-btn copy-cell-btn"
-                      title="复制该值的全部内容"
-                      @click="copyCellValue(item)"
-                    >
-                      <Copy :size="13" />
-                    </button>
-                  </div>
                 </td>
                 <td class="col-act" :style="getColStyle('__act')">
                   <div class="act-btns">
@@ -2120,14 +2078,6 @@ function duplicateArrayItem(idx: number) {
         </table>
       </div>
       <div class="rt-footer rt-footer-flex">
-        <button
-          type="button"
-          class="add-btn"
-          title="复制当前表格全部数据（含嵌套内容）"
-          @click="copyCurrentTable"
-        >
-          <Copy :size="14" /> 复制数据
-        </button>
         <button v-if="!addingArrayItem" type="button" class="add-btn" @click="openAddArrayItem">
           <Plus :size="14" /> 添加元素
         </button>
@@ -2448,6 +2398,8 @@ function duplicateArrayItem(idx: number) {
 
 .rt-wrapper.rt-nested .rt-table-scroll {
   max-height: 420px;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .rt-table {
@@ -2649,74 +2601,6 @@ function duplicateArrayItem(idx: number) {
   align-items: center;
   justify-content: center;
   gap: 2px;
-}
-
-.val-with-copy {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-width: 0;
-}
-
-.val-with-copy > .cell-input,
-.val-with-copy > .collapse-trigger,
-.val-with-copy > .bool-toggle {
-  flex: 1 1 auto;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.val-with-copy > .collapse-trigger {
-  overflow: hidden;
-}
-
-.val-with-copy > .collapse-trigger .summary-preview {
-  flex: 1 1 auto;
-  min-width: 0;
-  max-width: none;
-}
-
-.val-with-copy > .cell-input {
-  text-overflow: ellipsis;
-}
-
-.val-with-copy > .copy-cell-btn {
-  position: static;
-  flex: 0 0 0px;
-  width: 0;
-  height: 24px;
-  margin-left: 0;
-  padding: 0;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text-muted);
-  box-shadow: none;
-  transition: flex-basis 0.15s ease, width 0.15s ease, margin 0.15s ease, opacity 0.15s ease,
-    border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
-}
-
-.rt-row:hover .val-with-copy > .copy-cell-btn,
-.val-with-copy:focus-within > .copy-cell-btn {
-  flex-basis: 24px;
-  width: 24px;
-  height: 24px;
-  margin-left: 6px;
-  opacity: 1;
-  pointer-events: auto;
-  border-color: var(--border);
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-}
-
-.val-with-copy > .copy-cell-btn:hover,
-.val-with-copy > .copy-cell-btn:focus-visible {
-  border-color: var(--primary);
-  background: var(--primary-soft);
-  color: var(--primary);
 }
 
 .key-cell {
@@ -2960,7 +2844,7 @@ function duplicateArrayItem(idx: number) {
   --anchor-arrow-x: 24px;
   position: relative;
   width: 100%;
-  max-width: 100%;
+  max-width: none;
   box-sizing: border-box;
   border: 1px solid var(--border);
   border-left: 3px solid var(--nested-accent);
